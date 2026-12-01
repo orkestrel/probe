@@ -1773,12 +1773,13 @@ if (fs.existsSync(active) && !fs.existsSync(held) && !process.argv.includes('--s
 						throw new Error('The project deadline fixture did not arm')
 					}),
 				])
-				const include: string[] = []
 				for (const index of Array.from({ length: 10_000 }).keys()) {
-					const directory = `generated/d${index}`
-					scratch.write(`${directory}/index.ts`, 'export {}\n')
-					if (index < 3_000) include.push(`../${directory}/**/*.ts`)
+					scratch.write(`generated/d${index}/index.ts`, 'export {}\n')
 				}
+				const include = Array.from(
+					{ length: 3_000 },
+					(_, index) => `../generated/d${index}/**/*.ts`,
+				)
 				scratch.write(
 					project,
 					`${JSON.stringify({ compilerOptions: { skipLibCheck: true, types: [] }, include })}\n`,

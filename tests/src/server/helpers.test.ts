@@ -894,7 +894,7 @@ describe('server workspace walk', () => {
 		}
 	})
 
-	it('does not carry a linked tmp/probes of the root tmp directory', () => {
+	it('omits a linked tmp/probes of the root tmp directory', () => {
 		const outside = createScratch({ prefix: 'probe-helper-walk-outside-' })
 		const scratch = createScratch({ prefix: 'probe-helper-walk-probes-link-' })
 		try {

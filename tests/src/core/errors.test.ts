@@ -207,7 +207,7 @@ describe('failure adoption', () => {
 		for (const path of paths) {
 			const source = SOURCES[path]
 			expect(source, `${path} did not load as text`).toBeTypeOf('string')
-			if (typeof source !== 'string') continue
+			if (typeof source !== 'string') throw new Error(`${path} did not load as text`)
 			bare.push(...findBareErrors(source, path))
 		}
 		expect(bare).toStrictEqual([])

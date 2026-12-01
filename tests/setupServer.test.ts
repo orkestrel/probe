@@ -1,35 +1,78 @@
 import { utimesSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { createTeardown, waitForCondition } from '@orkestrel/test'
 import { createScratch, destroyScratch } from '@orkestrel/test/server'
 import { executeSync } from '@orkestrel/process/server'
+import { LintStage, Probe } from '@src/server'
 import { describe, expect, it } from 'vitest'
 import { WORKSPACE_ROOT } from './setup.js'
 import {
+	PROBE_LINT_FIXTURE,
 	REFUSED_RUNTIME_TARGETS,
+	buildClaim,
+	buildProbeClaim,
+	buildProbeFailureDrives,
+	buildRecord,
+	computeProbeBootBudget,
+	computeSlowestStageResult,
+	createHeavyDraft,
 	createLintFixture,
+	createLintWorkspace,
+	createProbeErrorDriver,
 	createTypeTerminationWorkspace,
 	createProbeServerHost,
+	createProbeServerInitialize,
 	createProbeServerRequest,
 	describeEnding,
 	extractClaimLiteral,
 	extractExportComment,
 	extractInterfaceProperties,
 	extractProbeSection,
+	findProbePipeLimit,
+	indexFrames,
 	isProbeServerChild,
 	killChildTree,
 	killFixtureServer,
+	observeLifecycleCases,
+	observeRefusalCases,
+	prepareTypeTermination,
 	probeRefusedTargets,
+	readAnswer,
 	readChildEnding,
 	readDirectoryNames,
+	readDocumentedTimings,
+	readFIFOGate,
 	readFixtureServer,
+	readFrames,
 	readHostEnding,
+	readInput,
+	readInputRefusal,
+	readPipeWrites,
+	readProbeContent,
+	readProbeTerminalFrame,
+	readProbeTerminalFrames,
+	readProveAnswer,
 	readSignalEnding,
+	readSignals,
+	readStallPayload,
+	releaseProbeGate,
 	requireProbeBuild,
+	restoreStandardInputFlow,
+	setStandardInputFlow,
 	spawnProbeServerHost,
+	stopProbeChild,
 	waitForFixtureServer,
+	waitForProbeArmed,
+	waitForProbeArming,
+	waitForProbeBoot,
+	waitForProbePhase,
+	writeProbeFixture,
+	writeProbeServerConstruction,
+	writeProbeServerRefusal,
 	writeProbeServerTarget,
 } from './setupServer.js'
 
@@ -376,5 +419,288 @@ describe('server test setup', () => {
 				scratch.destroy()
 			}
 		}
+	})
+
+	it('computes probe boot budget from warm and deadline bounds', () => {
+		expect(computeProbeBootBudget(100, 50)).toBe(2 * Math.max(150, 50 + 16_000) + 200)
+		expect(computeProbeBootBudget()).toBeGreaterThan(0)
+	})
+
+	it('resolves waitForProbeBoot on arm and rejects with emitted error', async () => {
+		const probe = new Probe({ workspace: ROOT })
+		try {
+			const armed = waitForProbeBoot(probe, 'arm boot', 1_000)
+			probe.emitter.emit('arm', probe.toolchain)
+			await expect(armed).resolves.toBeUndefined()
+
+			const fault = new Error('boot refused')
+			const errored = waitForProbeBoot(probe, 'error boot', 1_000)
+			probe.emitter.emit('error', fault)
+			await expect(errored).rejects.toBe(fault)
+		} finally {
+			await probe.destroy()
+		}
+	})
+
+	it('creates a valid MCP initialize request payload', () => {
+		expect(createProbeServerInitialize()).toMatchObject({
+			jsonrpc: '2.0',
+			method: 'initialize',
+			params: { protocolVersion: '2025-06-18' },
+		})
+	})
+
+	it('writes refusal, construction, and full probe workspace fixtures', () => {
+		const refusalScratch = createScratch({ prefix: 'probe-setup-refusal-' })
+		const constructionScratch = createScratch({ prefix: 'probe-setup-construction-' })
+		const fixtureScratch = createScratch({ prefix: 'probe-setup-fixture-' })
+		try {
+			writeProbeServerRefusal(refusalScratch, ROOT)
+			expect(refusalScratch.has('node_modules/vitest/package.json')).toBe(true)
+			expect(refusalScratch.has('tsconfig.json')).toBe(true)
+
+			writeProbeServerConstruction(constructionScratch, ROOT)
+			expect(constructionScratch.has('node_modules/oxlint')).toBe(true)
+			expect(constructionScratch.has('node_modules/vitest')).toBe(true)
+			expect(constructionScratch.has('node_modules/typescript')).toBe(false)
+
+			writeProbeFixture(fixtureScratch, ROOT)
+			expect(fixtureScratch.has('node_modules/oxlint/package.json')).toBe(true)
+			expect(fixtureScratch.has('node_modules/typescript')).toBe(true)
+			expect(fixtureScratch.has('node_modules/vitest')).toBe(true)
+			expect(fixtureScratch.has('vite.config.ts')).toBe(true)
+		} finally {
+			refusalScratch.destroy()
+			constructionScratch.destroy()
+			fixtureScratch.destroy()
+		}
+	})
+
+	it('waits for arming files, armed cleanup, and ProbeServer or bin phases', async () => {
+		const scratch = createScratch({ prefix: 'probe-setup-arming-' })
+		try {
+			const directory = scratch.ensure('tmp/probes')
+			scratch.write('tmp/probes/arm-type.ts', '')
+			scratch.write('tmp/probes/arm-runtime.ts', '')
+			await expect(waitForProbeArming(directory)).resolves.toBeUndefined()
+			await expect(
+				waitForProbePhase(directory, 'arming', 'active.test.probe-'),
+			).resolves.toBeUndefined()
+			await expect(
+				waitForProbePhase(directory, 'boot', 'active.test.probe-'),
+			).resolves.toBeUndefined()
+			const armed = waitForProbeArmed(directory)
+			scratch.remove('tmp/probes/arm-type.ts')
+			scratch.remove('tmp/probes/arm-runtime.ts')
+			await expect(armed).resolves.toBeUndefined()
+
+			scratch.write('tmp/probes/arm-type.ts', '')
+			scratch.write('tmp/probes/arm-runtime.ts', '')
+			const active = waitForProbePhase(directory, 'active', 'active.test.probe-')
+			await waitForProbeArming(directory)
+			scratch.remove('tmp/probes/arm-type.ts')
+			scratch.remove('tmp/probes/arm-runtime.ts')
+			scratch.write('tmp/probes/active.test.probe-1.ts', '')
+			await expect(active).resolves.toBeUndefined()
+
+			scratch.remove('tmp/probes/active.test.probe-1.ts')
+			scratch.write('tmp/probes/arm-type.ts', '')
+			scratch.write('tmp/probes/arm-runtime.ts', '')
+			const service = waitForProbePhase(directory, 'service', 'service.test.probe-')
+			await waitForProbeArming(directory)
+			scratch.remove('tmp/probes/arm-type.ts')
+			scratch.remove('tmp/probes/arm-runtime.ts')
+			scratch.write('tmp/probes/service.test.probe-1.ts', '')
+			await expect(service).resolves.toBeUndefined()
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('builds failure drives classifying claimant and workspace refusals', () => {
+		const scratch = createScratch({ prefix: 'probe-setup-drives-' })
+		try {
+			const drives = buildProbeFailureDrives(scratch.path, ROOT)
+			expect(drives.length).toBeGreaterThan(10)
+			const destroyed = drives.find((entry) => entry[2] === 'destroyed')
+			expect(destroyed).toBeDefined()
+			if (destroyed === undefined) throw new Error('Expected destroyed failure drive')
+			expect(destroyed[3]).toThrow('has been destroyed')
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('builds verdict records and reads MCP prove answers under limits', async () => {
+		const record = buildRecord(3)
+		expect(record['receipt']).toBe('probe:6ca20c3bff623031d3955b9d1a76d71d:type')
+		const answer = await readProveAnswer(record, { keys: 4096 })
+		expect(answer).toMatchObject({
+			jsonrpc: '2.0',
+			id: 1,
+			result: { structuredContent: record },
+		})
+	})
+
+	it('reads stdin and process signal listener counts', () => {
+		expect(readInput()).toMatchObject({
+			data: expect.any(Number),
+			close: expect.any(Number),
+			error: expect.any(Number),
+		})
+		expect(readSignals()).toMatchObject({
+			SIGINT: expect.any(Number),
+			SIGTERM: expect.any(Number),
+		})
+	})
+
+	it('builds heavy drafts, reads documented timings, and computes slowest stage', () => {
+		const draft = createHeavyDraft(7)
+		expect(draft.path).toBe('src/core/probe-heavy-7.ts')
+		expect(draft.text).toContain('HEAVY_7')
+		expect(readDocumentedTimings().length).toBeGreaterThan(0)
+		expect(
+			computeSlowestStageResult([
+				{ stage: 'type', elapsed: 12, issues: [] },
+				{ stage: 'lint', elapsed: 45, issues: [] },
+				{ stage: 'runtime', elapsed: 20, issues: [] },
+			]),
+		).toBe(45)
+	})
+
+	it('checks FIFO gate support and handles absent release gates safely', () => {
+		expect(typeof readFIFOGate('gate')).toBe('boolean')
+		const scratch = createScratch({ prefix: 'probe-setup-gate-' })
+		try {
+			expect(() => releaseProbeGate(resolve(scratch.path, 'absent'))).not.toThrow()
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it(
+		'reads pipe write settlement, pipe limits, stall payloads, and closed input refusals',
+		{
+			timeout: 30_000,
+		},
+		async () => {
+			expect(await readPipeWrites(4_096, 200)).toStrictEqual([true, true])
+			expect(await findProbePipeLimit(4_096, 5_120)).toBe(5_120)
+			expect(await findProbePipeLimit(4_096, 6_144)).toBe(6_144)
+			const stall = await readStallPayload()
+			expect(stall === undefined || typeof stall === 'number').toBe(true)
+			const refusal = await readInputRefusal()
+			expect(refusal === undefined || typeof refusal === 'string').toBe(true)
+			const killedRefusal = await readInputRefusal('SIGKILL')
+			expect(killedRefusal === undefined || typeof killedRefusal === 'string').toBe(true)
+		},
+	)
+
+	it('creates a lint workspace with installed binary and rule overrides', () => {
+		const scratch = createLintWorkspace()
+		try {
+			expect(scratch.has('.oxlintrc.json')).toBe(true)
+			expect(scratch.has('node_modules/oxlint/package.json')).toBe(true)
+		} finally {
+			scratch.destroy()
+		}
+	})
+
+	it('parses JSON-RPC answers, indexes frames, extracts content, and reads stream frames', async () => {
+		const lines = [
+			JSON.stringify({
+				jsonrpc: '2.0',
+				id: 1,
+				result: { content: [{ type: 'text', text: 'one' }] },
+			}),
+			JSON.stringify({
+				jsonrpc: '2.0',
+				id: 2,
+				result: { content: [{ type: 'text', text: 'two' }] },
+			}),
+		]
+		const indexed = indexFrames(lines)
+		expect(indexed.size).toBe(2)
+		const answer = readAnswer(indexed.get(1) ?? '')
+		expect(answer).toBeDefined()
+		if (answer === undefined) throw new Error('Expected parsed answer')
+		expect(readProbeContent(answer)).toBe('one')
+
+		const stream = new PassThrough()
+		const reader = createInterface({ input: stream })
+		const framesPromise = readFrames(reader, 1)
+		stream.write(`${lines[0]}\n`)
+		expect(await framesPromise).toStrictEqual([lines[0]])
+		reader.close()
+
+		const terminalOne = new PassThrough()
+		const readerOne = createInterface({ input: terminalOne })
+		const onePromise = readProbeTerminalFrame(readerOne)
+		terminalOne.write('\u001b[?25l{"ok":true}\u001b[?25h\n')
+		expect(await onePromise).toStrictEqual({ ok: true })
+		readerOne.close()
+
+		const terminalTwo = new PassThrough()
+		const readerTwo = createInterface({ input: terminalTwo })
+		const twoPromise = readProbeTerminalFrames(readerTwo, 2)
+		terminalTwo.write('\u001b[?25l{"ok":1}\u001b[?25h\n{"ok":2}\n')
+		expect(await twoPromise).toStrictEqual(['{"ok":1}', '{"ok":2}'])
+		readerTwo.close()
+	})
+
+	it('builds raw and typed probe claims and packed error driver scripts', () => {
+		const raw = buildClaim('sample', "export const VALUE: number = 'bad'\n")
+		expect(raw).toMatchObject({ project: 'configs/src/tsconfig.core.json' })
+		const typed = buildProbeClaim(
+			'sample',
+			{ path: 'tmp/probes/sample.test.ts', text: 'test' },
+			{ path: 'src/core/probe-claims-sample/helpers.ts', text: 'bad' },
+			'good',
+		)
+		expect(typed.control.stage).toBe('type')
+		const driver = createProbeErrorDriver()
+		expect(driver).toContain("Symbol.for('@orkestrel/probe.ProbeError')")
+	})
+
+	it('prepares type termination conditionally and toggles stdin flow safely', async () => {
+		const scratch = createScratch({ files: PROBE_LINT_FIXTURE })
+		const stage = new LintStage(scratch.path)
+		try {
+			await prepareTypeTermination(stage, 'warm')
+			expect(scratch.has('server.pid')).toBe(false)
+			await prepareTypeTermination(stage, 'inspection')
+			expect(scratch.has('server.pid')).toBe(true)
+		} finally {
+			await stage.destroy()
+			scratch.destroy()
+		}
+
+		const initial = setStandardInputFlow(false)
+		try {
+			expect(process.stdin.isPaused()).toBe(true)
+		} finally {
+			restoreStandardInputFlow(initial)
+		}
+	})
+
+	it('stops a running child process cleanly and skips an exited child', async () => {
+		const exited = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+		const endedExited = readChildEnding(exited)
+		await endedExited
+		await expect(stopProbeChild(exited, endedExited)).resolves.toBeUndefined()
+
+		const running = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10_000)'], {
+			stdio: 'ignore',
+		})
+		const endedRunning = readChildEnding(running)
+		await stopProbeChild(running, endedRunning, 'SIGKILL')
+		expect(running.exitCode !== null || running.signalCode !== null).toBe(true)
+	})
+
+	it('observes name-refusal and LintStage lifecycle cases from real implementations', async () => {
+		const refusals = observeRefusalCases()
+		expect(refusals).toHaveLength(16)
+		const lifecycle = await observeLifecycleCases()
+		expect(lifecycle.length).toBeGreaterThanOrEqual(15)
 	})
 })

@@ -28,9 +28,11 @@ import {
 	readDirectoryNames,
 	writeProbeFixture,
 	readFixtureServer,
+	restoreStandardInputFlow,
+	setStandardInputFlow,
 	spawnProbeServerHost,
-	waitForProbeArmed,
 	waitForProbeArming,
+	waitForProbePhase,
 	writeProbeServerConstruction,
 	writeProbeServerRefusal,
 	writeProbeServerTarget,
@@ -131,23 +133,22 @@ describe('probe server', () => {
 	// directions run against a real server, because what teardown must restore is what `start`
 	// found: a host already reading its own input keeps reading it, and a host that was not gets
 	// its paused stream back.
-	it('restores the standard input flow it found', { timeout: 180_000 }, async () => {
-		const initial = process.stdin.isPaused()
-		try {
-			for (const flowing of [true, false]) {
-				if (flowing) process.stdin.resume()
-				else process.stdin.pause()
+	it.for([true, false])(
+		'restores the standard input flow when initially flowing is %s',
+		{ timeout: 180_000 },
+		async (flowing) => {
+			const initial = setStandardInputFlow(flowing)
+			try {
 				expect(process.stdin.isPaused(), 'the test could not set the flow it needs').toBe(!flowing)
 				const server = new ProbeServer({ workspace: ROOT, deadline: 120_000 })
 				server.start()
 				await server.destroy()
 				expect(process.stdin.isPaused(), `flowing before start: ${String(flowing)}`).toBe(!flowing)
+			} finally {
+				restoreStandardInputFlow(initial)
 			}
-		} finally {
-			if (initial) process.stdin.pause()
-			else process.stdin.resume()
-		}
-	})
+		},
+	)
 
 	it('destroys a server that never started', { timeout: 180_000 }, async () => {
 		const scratch = createScratch({
@@ -409,8 +410,10 @@ describe('probe server', () => {
 		}
 	})
 
-	it('releases arming and active work through public destroy', { timeout: 180_000 }, async () => {
-		for (const phase of PROBE_SERVER_PHASES) {
+	it.for(PROBE_SERVER_PHASES)(
+		'releases %s work through public destroy',
+		{ timeout: 180_000 },
+		async (phase) => {
 			const scratch = createScratch({ prefix: `probe-server-${phase}-` })
 			const teardown = createTeardown()
 			teardown.add(() => destroyScratch(scratch))
@@ -421,19 +424,7 @@ describe('probe server', () => {
 			try {
 				const records = [createProbeServerInitialize(), createProbeServerRequest()]
 				host.child.stdin.write(`${records.map((record) => JSON.stringify(record)).join('\n')}\n`)
-				if (phase === 'arming') {
-					await waitForProbeArming(directory)
-				} else {
-					await waitForProbeArmed(directory)
-					await waitForCondition(
-						'the public-destroy runtime case to become active',
-						() =>
-							readDirectoryNames(directory).some((name) =>
-								name.startsWith('public-destroy-active.test.probe-'),
-							),
-						{ budget: 30_000, interval: 10 },
-					)
-				}
+				await waitForProbePhase(directory, phase, 'public-destroy-active.test.probe-')
 				host.child.send({ command: 'destroy' })
 				await waitForCondition(
 					`the ${phase} public teardown to settle`,
@@ -462,8 +453,8 @@ describe('probe server', () => {
 			} finally {
 				await teardown.destroy()
 			}
-		}
-	})
+		},
+	)
 
 	it('refuses a start after teardown', { timeout: 180_000 }, async () => {
 		const scratch = createScratch({ files: { 'package.json': '{}\n' } })

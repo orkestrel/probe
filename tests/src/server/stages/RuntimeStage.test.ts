@@ -598,7 +598,7 @@ describe('runtime stage', () => {
 	)
 
 	it(
-		'does not resolve a bare package specifier from the candidate overlay',
+		'refuses to resolve a bare package specifier from the candidate overlay',
 		{ timeout: 60_000 },
 		async () => {
 			const scratch = createScratch()

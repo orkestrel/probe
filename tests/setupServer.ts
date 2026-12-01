@@ -1,10 +1,13 @@
 import type { MCPLimitOptions } from '@orkestrel/mcp'
+import type { MatrixCase } from '@orkestrel/test'
 import type { Interface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { createTool, createToolManager } from '@orkestrel/tool'
 import { ProbeObservation, WORKSPACE_ROOT } from './setup.js'
 import {
+	LintStage,
 	inferTypeProject,
+	isRefusedName,
 	loadWorkspaceVitest,
 	readWorkspaceManifest,
 	resolveWorkspaceBinary,
@@ -33,13 +36,20 @@ import { resolve } from 'node:path'
 import { attempt } from '@orkestrel/contract'
 import { locateComment, unwrapComment } from '@orkestrel/guide'
 import { createMCPLegacy, createMCPServer, isJSONObject } from '@orkestrel/mcp'
-import { waitForCondition, waitForDelay, waitForEvent } from '@orkestrel/test'
+import {
+	buildMatrixSubjects,
+	filterMatrixDistinct,
+	waitForCondition,
+	waitForDelay,
+	waitForEvent,
+} from '@orkestrel/test'
 import {
 	LINT_TEARDOWN,
 	PROBE_DEADLINE,
 	PROBE_RESTARTS,
 	PROBE_WARM,
 	createDestroyedError,
+	isProbeError,
 } from '@src/core'
 import { createScratch, supportsDirectoryLinks } from '@orkestrel/test/server'
 
@@ -1378,6 +1388,72 @@ export async function readProbeTerminalFrame(output: Interface): Promise<unknown
 	return undefined
 }
 
+/** Reads the requested number of nonempty terminal frames after removing cursor controls. */
+export async function readProbeTerminalFrames(
+	output: Interface,
+	expected: number,
+): Promise<readonly string[]> {
+	const frames: string[] = []
+	for await (const line of output) {
+		const frame = line.replaceAll('\u001b[?25l', '').replaceAll('\u001b[?25h', '')
+		if (frame.trim() !== '') frames.push(frame)
+		if (frames.length === expected) break
+	}
+	return frames
+}
+
+/** Starts a type-termination fixture stage only when testing the active inspection phase. */
+export async function prepareTypeTermination(
+	stage: { start(): Promise<void> },
+	phase: (typeof PROBE_TYPE_TERMINATIONS)[number],
+): Promise<void> {
+	if (phase === 'inspection') await stage.start()
+}
+
+/** Sets standard input flowing or paused and returns its prior paused state. */
+export function setStandardInputFlow(flowing: boolean): boolean {
+	const initial = process.stdin.isPaused()
+	if (flowing) process.stdin.resume()
+	else process.stdin.pause()
+	return initial
+}
+
+/** Restores standard input to the recorded prior paused state. */
+export function restoreStandardInputFlow(paused: boolean): void {
+	if (paused) process.stdin.pause()
+	else process.stdin.resume()
+}
+
+/** Waits until a ProbeServer or bin entry reaches the requested boot or active case phase. */
+export async function waitForProbePhase(
+	directory: string,
+	phase: 'arming' | 'active' | 'boot' | 'service',
+	prefix: string,
+	budget = 30_000,
+): Promise<void> {
+	if (phase === 'arming' || phase === 'boot') {
+		await waitForProbeArming(directory)
+		return
+	}
+	await waitForProbeArmed(directory)
+	await waitForCondition(
+		`the active case ${prefix} to enter ${directory}`,
+		() => readDirectoryNames(directory).some((name) => name.startsWith(prefix)),
+		{ budget, interval: 10 },
+	)
+}
+
+/** Terminates a still-running child process with the supplied signal and awaits its exit. */
+export async function stopProbeChild(
+	child: ChildProcess,
+	ended: Promise<Ending>,
+	signal: NodeJS.Signals = 'SIGTERM',
+): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) return
+	child.kill(signal)
+	await ended
+}
+
 /** Refuses missing or stale built entries before a proof starts their processes. */
 export function requireProbeBuild(root: string, entries: readonly string[]): void {
 	const newest = readdirSync(resolve(root, 'src'), { recursive: true, withFileTypes: true })
@@ -1580,3 +1656,273 @@ export const PROBE_LINT_HOST = [
 	"console.log('refused ' + refused)",
 	"console.log('settled ' + result.stage + ' ' + result.issues.length)",
 ].join('\n')
+
+/** Lists the fault-code categories evaluated by the name-refusal matrix. */
+export const PROBE_REFUSAL_CODES = Object.freeze([
+	'ENAMETOOLONG',
+	'ERR_INVALID_ARG_VALUE',
+	'ENOENT',
+	'other',
+] as const)
+
+/** Lists the parent-directory states evaluated by the name-refusal matrix. */
+export const PROBE_REFUSAL_PARENTS = Object.freeze(['directory', 'absent'] as const)
+
+/** Observes `isRefusedName` across every fault code, NUL presence, and parent state combination. */
+export function observeRefusalCases(): readonly MatrixCase[] {
+	const scratch = createScratch({ prefix: 'probe-refusal-matrix-' })
+	try {
+		const existing = scratch.ensure('existing')
+		const missing = resolve(scratch.path, 'missing')
+		const subjects = buildMatrixSubjects({
+			code: PROBE_REFUSAL_CODES,
+			nul: [true, false],
+			parent: PROBE_REFUSAL_PARENTS,
+		})
+		return filterMatrixDistinct(
+			subjects.map((subject) => {
+				const directory = subject['parent'] === 'directory' ? existing : missing
+				const filename = subject['nul'] === true ? 'bad\0.test.ts' : 'clean.test.ts'
+				const code = subject['code'] === 'other' ? 'EACCES' : String(subject['code'])
+				const error = Object.assign(new Error('fixture fault'), { code })
+				return {
+					label: JSON.stringify(subject),
+					subject,
+					observed: {
+						refused: isRefusedName(resolve(directory, filename), error) ? 'yes' : 'no',
+					},
+				}
+			}),
+		)
+	} finally {
+		scratch.destroy()
+	}
+}
+
+/** Lists the lifecycle states of `LintStage`. */
+export const PROBE_STAGE_STATES = Object.freeze([
+	'idle',
+	'warming',
+	'ready',
+	'failed',
+	'destroyed',
+] as const)
+
+/** Lists the lifecycle events of `LintStage`. */
+export const PROBE_STAGE_EVENTS = Object.freeze([
+	'start',
+	'settle',
+	'fail',
+	'inspect',
+	'destroy',
+] as const)
+
+/** Drives real `LintStage` instances across reachable lifecycle transitions and observes outcomes. */
+export async function observeLifecycleCases(): Promise<readonly MatrixCase[]> {
+	const cases: MatrixCase[] = []
+	const subject = {
+		files: [],
+		test: { path: 'tests/src/server/matrix-lifecycle.test.ts', text: PROBE_LINT_PASSING },
+	}
+	const open = { signal: PROBE_LINT_UNBOUNDED }
+
+	// 1. idle -> warming (start), warming -> warming (start, inspect), warming -> destroyed (destroy)
+	const silentWarmScratch = createScratch({ files: PROBE_LINT_FIXTURE })
+	silentWarmScratch.write('silent-initialize', '')
+	const silentWarm = new LintStage(silentWarmScratch.path)
+	try {
+		const started = silentWarm.start()
+		void started.catch(() => {})
+		const startState = await Promise.race([
+			started.then(
+				() => 'settled',
+				() => 'rejected',
+			),
+			waitForDelay(20).then(() => 'pending'),
+		])
+		cases.push({
+			label: 'idle + start',
+			subject: { from: 'idle', event: 'start' },
+			observed: { to: 'warming', result: startState },
+		})
+		const joinedStart = silentWarm.start()
+		cases.push({
+			label: 'warming + start',
+			subject: { from: 'warming', event: 'start' },
+			observed: { to: 'warming', result: joinedStart === started ? 'joined' : 'diverged' },
+		})
+		const joinedInspect = silentWarm.inspect(subject, open)
+		void joinedInspect.catch(() => {})
+		const inspectState = await Promise.race([
+			joinedInspect.then(
+				() => 'settled',
+				() => 'rejected',
+			),
+			waitForDelay(20).then(() => 'joined'),
+		])
+		cases.push({
+			label: 'warming + inspect',
+			subject: { from: 'warming', event: 'inspect' },
+			observed: { to: 'warming', result: inspectState },
+		})
+		await silentWarm.destroy()
+		cases.push({
+			label: 'warming + destroy',
+			subject: { from: 'warming', event: 'destroy' },
+			observed: { to: 'destroyed', result: 'settled' },
+		})
+		await joinedInspect.catch(() => {})
+	} finally {
+		await silentWarm.destroy()
+		silentWarmScratch.destroy()
+	}
+
+	// 2. idle -> warming (inspect)
+	const silentInspectScratch = createScratch({ files: PROBE_LINT_FIXTURE })
+	silentInspectScratch.write('silent-initialize', '')
+	const silentInspect = new LintStage(silentInspectScratch.path)
+	try {
+		const pendingInspect = silentInspect.inspect(subject, open)
+		void pendingInspect.catch(() => {})
+		const state = await Promise.race([
+			pendingInspect.then(
+				() => 'settled',
+				() => 'rejected',
+			),
+			waitForDelay(20).then(() => 'pending'),
+		])
+		cases.push({
+			label: 'idle + inspect',
+			subject: { from: 'idle', event: 'inspect' },
+			observed: { to: 'warming', result: state },
+		})
+		await silentInspect.destroy()
+		await pendingInspect.catch(() => {})
+	} finally {
+		await silentInspect.destroy()
+		silentInspectScratch.destroy()
+	}
+
+	// 3. idle -> destroyed (destroy), destroyed -> destroyed (start, inspect, destroy)
+	const idleScratch = createScratch({ files: PROBE_LINT_FIXTURE })
+	const idleStage = new LintStage(idleScratch.path)
+	try {
+		const closing = idleStage.destroy()
+		await closing
+		cases.push({
+			label: 'idle + destroy',
+			subject: { from: 'idle', event: 'destroy' },
+			observed: { to: 'destroyed', result: 'settled' },
+		})
+		const destroyedStart = await idleStage.start().then(
+			() => 'settled',
+			(error: unknown) =>
+				isProbeError(error) && error.code === 'destroyed' ? 'destroyed' : 'other',
+		)
+		cases.push({
+			label: 'destroyed + start',
+			subject: { from: 'destroyed', event: 'start' },
+			observed: { to: 'destroyed', result: destroyedStart },
+		})
+		const destroyedInspect = await idleStage.inspect(subject, open).then(
+			() => 'settled',
+			(error: unknown) =>
+				isProbeError(error) && error.code === 'destroyed' ? 'destroyed' : 'other',
+		)
+		cases.push({
+			label: 'destroyed + inspect',
+			subject: { from: 'destroyed', event: 'inspect' },
+			observed: { to: 'destroyed', result: destroyedInspect },
+		})
+		const repeatDestroy = idleStage.destroy()
+		await repeatDestroy
+		cases.push({
+			label: 'destroyed + destroy',
+			subject: { from: 'destroyed', event: 'destroy' },
+			observed: { to: 'destroyed', result: repeatDestroy === closing ? 'settled' : 'diverged' },
+		})
+	} finally {
+		await idleStage.destroy()
+		idleScratch.destroy()
+	}
+
+	// 4. warming -> ready (settle), ready -> ready (start, inspect), ready -> destroyed (destroy)
+	const readyScratch = createScratch({ files: PROBE_LINT_FIXTURE })
+	const readyStage = new LintStage(readyScratch.path)
+	try {
+		await readyStage.start()
+		cases.push({
+			label: 'warming + settle',
+			subject: { from: 'warming', event: 'settle' },
+			observed: { to: 'ready', result: 'ready' },
+		})
+		await readyStage.start()
+		cases.push({
+			label: 'ready + start',
+			subject: { from: 'ready', event: 'start' },
+			observed: { to: 'ready', result: 'settled' },
+		})
+		const result = await readyStage.inspect(subject, open)
+		cases.push({
+			label: 'ready + inspect',
+			subject: { from: 'ready', event: 'inspect' },
+			observed: {
+				to: 'ready',
+				result: result.stage === 'lint' && result.issues.length === 0 ? 'settled' : 'unexpected',
+			},
+		})
+		await readyStage.destroy()
+		cases.push({
+			label: 'ready + destroy',
+			subject: { from: 'ready', event: 'destroy' },
+			observed: { to: 'destroyed', result: 'settled' },
+		})
+	} finally {
+		await readyStage.destroy()
+		readyScratch.destroy()
+	}
+
+	// 5. warming -> failed (fail), failed -> failed (start, inspect), failed -> destroyed (destroy)
+	const failedScratch = createScratch({ files: { 'package.json': '{}\n' } })
+	const failedStage = new LintStage(failedScratch.path)
+	try {
+		const initialFail = await failedStage.start().then(
+			() => 'settled',
+			() => 'rejected',
+		)
+		cases.push({
+			label: 'warming + fail',
+			subject: { from: 'warming', event: 'fail' },
+			observed: { to: 'failed', result: initialFail },
+		})
+		const repeatStart = await failedStage.start().then(
+			() => 'settled',
+			() => 'rejected',
+		)
+		cases.push({
+			label: 'failed + start',
+			subject: { from: 'failed', event: 'start' },
+			observed: { to: 'failed', result: repeatStart },
+		})
+		const failedInspect = await failedStage.inspect(subject, open).then(
+			() => 'settled',
+			() => 'rejected',
+		)
+		cases.push({
+			label: 'failed + inspect',
+			subject: { from: 'failed', event: 'inspect' },
+			observed: { to: 'failed', result: failedInspect },
+		})
+		await failedStage.destroy()
+		cases.push({
+			label: 'failed + destroy',
+			subject: { from: 'failed', event: 'destroy' },
+			observed: { to: 'destroyed', result: 'settled' },
+		})
+	} finally {
+		await failedStage.destroy()
+		failedScratch.destroy()
+	}
+
+	return filterMatrixDistinct(cases)
+}

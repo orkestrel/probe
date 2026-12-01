@@ -18,6 +18,7 @@ import {
 	readFrames,
 	buildClaim,
 	readProbeTerminalFrame,
+	readProbeTerminalFrames,
 	requireProbeBuild,
 } from '../../setupServer.js'
 import { version } from '../../../package.json' with { type: 'json' }
@@ -51,8 +52,8 @@ import {
 	killChildTree,
 	readChildEnding,
 	readSignalEnding,
-	waitForProbeArmed,
-	waitForProbeArming,
+	stopProbeChild,
+	waitForProbePhase,
 	writeProbeServerTarget,
 } from '../../setupServer.js'
 import { WORKSPACE_ROOT } from '../../setup.js'
@@ -76,9 +77,9 @@ const ARMING_TIMEOUT = 30_000
 // names; this bound sits far above that so a loaded host reports a hang rather than its own load.
 const TEARDOWN_BOUND = 60_000
 
-beforeAll(() => requireProbeBuild(ROOT, [BUILT_ENTRY, fileURLToPath(BUILT_SERVER)]))
-
 describe('bin entry', () => {
+	beforeAll(() => requireProbeBuild(ROOT, [BUILT_ENTRY, fileURLToPath(BUILT_SERVER)]))
+
 	it('occupies the path the manifest declares side-effectful', () => {
 		const manifest: unknown = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8'))
 		expect(manifest).toMatchObject({ sideEffects: expect.arrayContaining([`./${ENTRY}`]) })
@@ -143,7 +144,7 @@ describe('bin entry', () => {
 			})
 			const missing = readAnswer(indexFrames(frames).get(1) ?? '')
 			expect(missing).toMatchObject({ isError: true })
-			if (missing === undefined) return
+			if (missing === undefined) throw new Error('Expected missing toolchain answer')
 			expect(readProbeContent(missing)).toContain('typescript does not publish a readable manifest')
 
 			scratch.write('node_modules/typescript/package.json', '{"name":"typescript"}\n')
@@ -154,7 +155,7 @@ describe('bin entry', () => {
 			})
 			const malformed = readAnswer(indexFrames(frames).get(2) ?? '')
 			expect(malformed).toMatchObject({ isError: true })
-			if (malformed === undefined) return
+			if (malformed === undefined) throw new Error('Expected malformed toolchain answer')
 			expect(readProbeContent(malformed)).toContain('typescript publishes no readable version')
 			const lines = Buffer.concat(errors)
 				.toString('utf8')
@@ -260,29 +261,29 @@ describe('bin entry', () => {
 				const answered = indexFrames(frames)
 				const initialized = answered.get(1)
 				expect({ ...evidence, initialized }).toMatchObject({ initialized: expect.any(String) })
-				if (initialized === undefined) return
+				if (initialized === undefined) throw new Error('Expected initialized frame')
 				expect(JSON.parse(initialized)).toMatchObject({
 					error: { code: -32000, data: { origin: 'workspace', code: 'malformed' } },
 				})
 				const listed = answered.get(2)
 				expect({ ...evidence, listed }).toMatchObject({ listed: expect.any(String) })
-				if (listed === undefined) return
+				if (listed === undefined) throw new Error('Expected listed frame')
 				expect(readAnswer(listed)).toMatchObject({
 					tools: [expect.objectContaining({ name: 'prove' })],
 				})
 				const refused = answered.get(3)
 				expect({ ...evidence, refused }).toMatchObject({ refused: expect.any(String) })
-				if (refused === undefined) return
+				if (refused === undefined) throw new Error('Expected refused frame')
 				const refusedAnswer = readAnswer(refused)
 				expect(refusedAnswer).toMatchObject({ isError: true })
-				if (refusedAnswer === undefined) return
+				if (refusedAnswer === undefined) throw new Error('Expected refused answer')
 				expect(readProbeContent(refusedAnswer)).toContain('project: missing; expected string')
 				const admitted = answered.get(4)
 				expect({ ...evidence, admitted }).toMatchObject({ admitted: expect.any(String) })
-				if (admitted === undefined) return
+				if (admitted === undefined) throw new Error('Expected admitted frame')
 				const admittedAnswer = readAnswer(admitted)
 				expect(admittedAnswer).toMatchObject({ isError: true })
-				if (admittedAnswer === undefined) return
+				if (admittedAnswer === undefined) throw new Error('Expected admitted answer')
 				expect(readProbeContent(admittedAnswer)).toContain(
 					'typescript does not publish a readable manifest',
 				)
@@ -380,17 +381,14 @@ describe('bin entry', () => {
 						for (const frame of frames) {
 							const answer = readAnswer(frame)
 							expect(answer).toBeDefined()
-							if (answer === undefined) continue
+							if (answer === undefined) throw new Error('Expected frame answer')
 							expect(isVerdict(answer['structuredContent'])).toBe(true)
 							expect(readProbeContent(answer)).toMatch(/^probe .+receipt probe:/s)
 						}
 						expect(Buffer.concat(errors).toString('utf8')).toBe('')
 						expect(scratch.read(`${label}.log`)).toBe('arm\nerror arm\n')
 					} finally {
-						if (child.exitCode === null && child.signalCode === null) {
-							child.kill('SIGTERM')
-							await ended
-						}
+						await stopProbeChild(child, ended)
 						output.close()
 					}
 				}
@@ -526,18 +524,13 @@ describe('bin entry', () => {
 					},
 				},
 			)
-			const lines: string[] = []
 			const errors: Buffer[] = []
 			child.stderr.on('data', (chunk: Buffer) => errors.push(chunk))
 			const output = createInterface({ input: child.stdout })
 			try {
 				await waitForDelay(250)
 				child.stdin.write(requests.map((request) => JSON.stringify(request)).join('\n') + '\n')
-				for await (const line of output) {
-					const frame = line.replaceAll('\u001b[?25l', '').replaceAll('\u001b[?25h', '')
-					if (frame.trim() !== '') lines.push(frame)
-					if (lines.length === requests.length) break
-				}
+				const lines = await readProbeTerminalFrames(output, requests.length)
 				expect(lines).toHaveLength(6)
 				expect(Buffer.concat(errors).toString('utf8')).not.toContain('Error')
 				const responses: readonly unknown[] = lines.map((line) => JSON.parse(line))
@@ -693,10 +686,10 @@ describe('bin entry', () => {
 					const frame = answered.get(id) ?? '{}'
 					const answer = readAnswer(frame)
 					expect(answer, `no result on ${frame}`).toBeDefined()
-					if (answer === undefined) continue
+					if (answer === undefined) throw new Error(`no result on ${frame}`)
 					const record = answer['structuredContent']
 					expect(isVerdict(record), `no verdict on ${frame}`).toBe(true)
-					if (!isVerdict(record)) continue
+					if (!isVerdict(record)) throw new Error(`no verdict on ${frame}`)
 					expect(answer['content']).toStrictEqual([{ type: 'text', text: formatVerdict(record) }])
 					expect(record.receipt).toMatch(/^probe:/)
 					expect(answer['isError']).toBeUndefined()
@@ -751,10 +744,10 @@ describe('bin entry', () => {
 				const frames = await readFrames(output, 1)
 				const answer = readAnswer(frames[0] ?? '')
 				expect(answer, `no result on ${frames[0] ?? ''}`).toBeDefined()
-				if (answer === undefined) return
+				if (answer === undefined) throw new Error(`no result on ${frames[0] ?? ''}`)
 				const record = answer['structuredContent']
 				expect(isVerdict(record), `no verdict on ${frames[0] ?? ''}`).toBe(true)
-				if (!isVerdict(record)) return
+				if (!isVerdict(record)) throw new Error(`no verdict on ${frames[0] ?? ''}`)
 				expect(answer['content']).toStrictEqual([{ type: 'text', text: formatVerdict(record) }])
 				// Measured against the installed package: its default key bound carries a verdict whose
 				// control reports one issue and refuses the next one, so a control reporting more than
@@ -823,11 +816,11 @@ describe('bin entry', () => {
 				expect(wide).not.toContain('-32603')
 				const answer = readAnswer(wide)
 				expect(answer, `no result on ${wide.slice(0, 200)}`).toBeDefined()
-				if (answer === undefined) return
+				if (answer === undefined) throw new Error(`no result on ${wide.slice(0, 200)}`)
 				expect(answer['structuredContent']).toBeUndefined()
 				const text = readProbeContent(answer)
 				expect(text, 'the result carries no single text block').toBeDefined()
-				if (text === undefined) return
+				if (text === undefined) throw new Error('the result carries no single text block')
 				// The whole rendering rather than the fallback: the stage lines are what the fallback
 				// drops, and the issues this control reports are what put the record past the bound.
 				const reported = /^control type: (\d+) issues/m.exec(text)?.[1]
@@ -901,11 +894,11 @@ describe('bin entry', () => {
 				expect(frame).not.toContain('-32603')
 				const answer = readAnswer(frame)
 				expect(answer, `no result on ${frame.slice(0, 200)}`).toBeDefined()
-				if (answer === undefined) return
+				if (answer === undefined) throw new Error(`no result on ${frame.slice(0, 200)}`)
 				expect(answer['structuredContent']).toBeUndefined()
 				const text = readProbeContent(answer)
 				expect(text, 'the result carries no single text block').toBeDefined()
-				if (text === undefined) return
+				if (text === undefined) throw new Error('the result carries no single text block')
 				const lines = text.split('\n')
 				expect(lines).toHaveLength(4)
 				expect(lines[0]).toMatch(/^probe [0-9a-f-]+ \(\d+ ms\)$/)
@@ -968,13 +961,15 @@ describe('bin entry', () => {
 				expect(tools[0]?.description).toContain("import.meta.env.MODE === 'benchmark'")
 				const outcome = await client.call('prove', claim)
 				expect(outcome.resultType).toBe('complete')
-				if (outcome.resultType !== 'complete') return
+				if (outcome.resultType !== 'complete') {
+					throw new Error(`Expected complete outcome, got ${outcome.resultType}`)
+				}
 				// A record rather than a string: this client prefers a result's `structuredContent` over
 				// its content blocks, so a client holding the reply holds the `Verdict` the process built.
 				// The rendered text rides beside it in the result's one content block, which the raw-wire
 				// drives read.
 				expect(isVerdict(outcome.value)).toBe(true)
-				if (!isVerdict(outcome.value)) return
+				if (!isVerdict(outcome.value)) throw new Error('Expected verdict outcome value')
 				expect(formatVerdict(outcome.value).trimEnd().split('\n').at(-1)).toMatch(/^receipt probe:/)
 			} finally {
 				const teardown = createTeardown()
@@ -1027,12 +1022,14 @@ describe('bin entry', () => {
 				expect(tools[0]?.description).toContain("import.meta.env.MODE === 'benchmark'")
 				const outcome = await client.call('prove', claim)
 				expect(outcome.resultType).toBe('complete')
-				if (outcome.resultType !== 'complete') return
+				if (outcome.resultType !== 'complete') {
+					throw new Error(`Expected complete outcome, got ${outcome.resultType}`)
+				}
 				// The record survives the legacy projection: `createMCPLegacy` drops the modern stamp
 				// and carries `structuredContent` through, so a client pinned to the legacy revision
 				// reads the same `Verdict` a modern client reads.
 				expect(isVerdict(outcome.value)).toBe(true)
-				if (!isVerdict(outcome.value)) return
+				if (!isVerdict(outcome.value)) throw new Error('Expected verdict outcome value')
 				expect(formatVerdict(outcome.value).trimEnd().split('\n').at(-1)).toMatch(/^receipt probe:/)
 			} finally {
 				const teardown = createTeardown()
@@ -1155,101 +1152,92 @@ describe('bin entry', () => {
 	// load-bearing half: teardown awaits the boot in flight, so it takes seconds, and every
 	// termination listener Vitest installs while warming would end the process a millisecond after
 	// the signal and leave the boot's own files in the target's tree.
-	for (const delivery of DELIVERIES) {
-		it(
-			`leaves the target clean when ${delivery.signal} reaches the entry during ${delivery.phase}`,
-			{ timeout: 120_000 },
-			async (context) => {
-				// The control comes first: a child holding no handler cannot exit 0 on the signal, so an
-				// instrument reporting a handled ending for that one would be reading nothing about the
-				// handler.
-				expect(await readSignalEnding(delivery.signal, UNHANDLED)).not.toStrictEqual({
-					code: 0,
-					signal: null,
-				})
-				const ending = await readSignalEnding(delivery.signal, HANDLED)
-				// The graceful teardown this proof is about starts in the entry's own signal handler, so
-				// a host that terminates a signalled child instead of delivering the signal cannot build
-				// the condition through this door. The skip leaves the graceful path unmeasured here and
-				// claims nothing about the entry: what such a host leaves in the target is swept at the
-				// next boot, which the orphan-sweep proofs cover.
-				context.skip(
-					ending.code !== 0,
-					`this host ends a child holding its own ${delivery.signal} handler as ${describeEnding(ending)}, so child.kill runs no handler here and the entry's graceful teardown cannot be reached`,
-				)
-				const scratch = createScratch()
-				writeProbeServerTarget(scratch, ROOT)
-				const directory = resolve(scratch.path, 'tmp/probes')
-				const specification = {
-					path: 'tmp/probes/signal-active.test.ts',
-					text: "import { test } from 'vitest'\ntest('waits', async () => await new Promise((resolve) => setTimeout(resolve, 60_000)))\n",
-				}
-				const request = {
-					jsonrpc: '2.0',
-					id: 1,
-					method: 'tools/call',
-					params: {
-						name: 'prove',
-						arguments: {
-							project: 'tsconfig.json',
-							case: {
-								files: [{ path: 'src/signal/constants.ts', text: CLEAN }],
-								test: specification,
-							},
-							control: {
-								files: [{ path: 'src/signal/constants.ts', text: BROKEN }],
-								test: specification,
-								stage: 'type',
-								reason: 'the source assigns a string to a number',
-							},
+	it.for(DELIVERIES)(
+		'leaves the target clean when $signal reaches the entry during $phase',
+		{ timeout: 120_000 },
+		async (delivery, context) => {
+			// The control comes first: a child holding no handler cannot exit 0 on the signal, so an
+			// instrument reporting a handled ending for that one would be reading nothing about the
+			// handler.
+			expect(await readSignalEnding(delivery.signal, UNHANDLED)).not.toStrictEqual({
+				code: 0,
+				signal: null,
+			})
+			const ending = await readSignalEnding(delivery.signal, HANDLED)
+			// The graceful teardown this proof is about starts in the entry's own signal handler, so
+			// a host that terminates a signalled child instead of delivering the signal cannot build
+			// the condition through this door. The skip leaves the graceful path unmeasured here and
+			// claims nothing about the entry: what such a host leaves in the target is swept at the
+			// next boot, which the orphan-sweep proofs cover.
+			context.skip(
+				ending.code !== 0,
+				`this host ends a child holding its own ${delivery.signal} handler as ${describeEnding(ending)}, so child.kill runs no handler here and the entry's graceful teardown cannot be reached`,
+			)
+			const scratch = createScratch()
+			writeProbeServerTarget(scratch, ROOT)
+			const directory = resolve(scratch.path, 'tmp/probes')
+			const specification = {
+				path: 'tmp/probes/signal-active.test.ts',
+				text: "import { test } from 'vitest'\ntest('waits', async () => await new Promise((resolve) => setTimeout(resolve, 60_000)))\n",
+			}
+			const request = {
+				jsonrpc: '2.0',
+				id: 1,
+				method: 'tools/call',
+				params: {
+					name: 'prove',
+					arguments: {
+						project: 'tsconfig.json',
+						case: {
+							files: [{ path: 'src/signal/constants.ts', text: CLEAN }],
+							test: specification,
+						},
+						control: {
+							files: [{ path: 'src/signal/constants.ts', text: BROKEN }],
+							test: specification,
+							stage: 'type',
+							reason: 'the source assigns a string to a number',
 						},
 					},
-				}
-				const child = spawn(process.execPath, [BUILT_ENTRY], {
-					cwd: scratch.path,
-					stdio: ['pipe', 'pipe', 'pipe'],
-				})
-				const exited = readChildEnding(child)
-				try {
-					child.stdin.write(JSON.stringify(request) + '\n')
-					if (delivery.phase === 'boot') {
-						await waitForProbeArming(directory)
-					} else {
-						await waitForProbeArmed(directory)
-						await waitForCondition(
-							'the admitted runtime case to become active',
-							() =>
-								readDirectoryNames(directory).some((name) =>
-									name.startsWith('signal-active.test.probe-'),
-								),
-							{ budget: ARMING_TIMEOUT, interval: 10 },
-						)
+				},
+			}
+			const child = spawn(process.execPath, [BUILT_ENTRY], {
+				cwd: scratch.path,
+				stdio: ['pipe', 'pipe', 'pipe'],
+			})
+			const exited = readChildEnding(child)
+			try {
+				child.stdin.write(JSON.stringify(request) + '\n')
+				await waitForProbePhase(
+					directory,
+					delivery.phase,
+					'signal-active.test.probe-',
+					ARMING_TIMEOUT,
+				)
+				const started = performance.now()
+				child.kill(delivery.signal)
+				const outcome = await exited
+				const elapsed = performance.now() - started
+				// A zero exit code is the whole claim: a host that lost the race to Vitest's own
+				// handler exits 143, and one the harness force-killed reports a signal instead of
+				// a code. The bound is generous against the seconds a boot-time teardown takes,
+				// because it is here to catch a hang rather than to grade the host.
+				expect(outcome).toStrictEqual({ code: 0, signal: null })
+				expect(elapsed).toBeLessThan(TEARDOWN_BOUND)
+				expect(readDirectoryNames(directory)).toStrictEqual([])
+			} finally {
+				const teardown = createTeardown()
+				teardown.add(() => scratch.destroy())
+				teardown.add(async () => {
+					if (child.exitCode === null && child.signalCode === null) {
+						child.kill('SIGKILL')
+						await exited
 					}
-					const started = performance.now()
-					child.kill(delivery.signal)
-					const outcome = await exited
-					const elapsed = performance.now() - started
-					// A zero exit code is the whole claim: a host that lost the race to Vitest's own
-					// handler exits 143, and one the harness force-killed reports a signal instead of
-					// a code. The bound is generous against the seconds a boot-time teardown takes,
-					// because it is here to catch a hang rather than to grade the host.
-					expect(outcome).toStrictEqual({ code: 0, signal: null })
-					expect(elapsed).toBeLessThan(TEARDOWN_BOUND)
-					expect(readDirectoryNames(directory)).toStrictEqual([])
-				} finally {
-					const teardown = createTeardown()
-					teardown.add(() => scratch.destroy())
-					teardown.add(async () => {
-						if (child.exitCode === null && child.signalCode === null) {
-							child.kill('SIGKILL')
-							await exited
-						}
-					})
-					await teardown.destroy()
-				}
-			},
-		)
-	}
+				})
+				await teardown.destroy()
+			}
+		},
+	)
 })
 
 describe('eager bin onset', () => {

@@ -1,5 +1,9 @@
 import { PROBE_TYPE_CONFIG as STRICT } from '../../../setupServer.js'
-import { PROBE_TYPE_TERMINATIONS, createTypeTerminationWorkspace } from '../../../setupServer.js'
+import {
+	PROBE_TYPE_TERMINATIONS,
+	createTypeTerminationWorkspace,
+	prepareTypeTermination,
+} from '../../../setupServer.js'
 import {
 	existsSync,
 	mkdirSync,
@@ -32,7 +36,7 @@ describe('type stage', () => {
 			const scratch = createTypeTerminationWorkspace()
 			const stage = new TypeStage(scratch.path)
 			try {
-				if (phase === 'inspection') await stage.start()
+				await prepareTypeTermination(stage, phase)
 				scratch.write('hold', '')
 				const pending =
 					phase === 'warm'

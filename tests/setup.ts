@@ -1,6 +1,7 @@
-import type { StageResult, Draft, Issue, Project, Stage, Toolchain } from '@src/core'
-import { PROBE_STAGES, isProbeError } from '@src/core'
-import { resolveRoot } from '@orkestrel/test'
+import type { MatrixCase, MatrixSubject } from '@orkestrel/test'
+import type { StageResult, Draft, Issue, Project, Stage, Toolchain, Verdict } from '@src/core'
+import { PROBE_STAGES, computeReceipt, isProbeError } from '@src/core'
+import { buildMatrixSubjects, filterMatrixDistinct, resolveRoot } from '@orkestrel/test'
 
 export const WORKSPACE_ROOT = resolveRoot(import.meta)
 
@@ -92,4 +93,76 @@ export const PROBE_EXAMPLE_ISSUE: Issue = {
 	origin: 'claimant',
 	path: 'src/core/greeting.ts',
 	message: 'not assignable',
+}
+
+/** Lists the boolean values shared by receipt decision condition axes. */
+export const PROBE_RECEIPT_BOOLEANS = Object.freeze([true, false] as const)
+
+/** Builds a real Verdict exercising the five independent boolean receipt conditions. */
+export function buildReceiptVerdict(subject: MatrixSubject, stage: Stage): Verdict {
+	const ran = subject['ran'] === true
+	const clean = subject['clean'] === true
+	const faulted = subject['faulted'] === true
+	const broke = subject['broke'] === true
+	const stayed = subject['stayed'] === true
+	const other = PROBE_STAGES.find((name) => name !== stage) ?? 'lint'
+	const caseResults: StageResult[] = PROBE_STAGES.filter((name) => ran || name !== other).map(
+		(name, index) => ({
+			stage: name,
+			elapsed: 1,
+			issues:
+				!clean && index === 0
+					? [{ origin: 'workspace', path: 'tsconfig.json', message: 'workspace fault' }]
+					: [],
+		}),
+	)
+	const controlResults: StageResult[] = PROBE_STAGES.map((name) => {
+		const issues: Issue[] = []
+		if (name === stage && broke) {
+			issues.push({ origin: 'claimant', path: 'src/core/claim.ts', message: 'claimant broke' })
+		}
+		if (name === other && !stayed) {
+			issues.push({ origin: 'claimant', path: 'src/core/other.ts', message: 'control drifted' })
+		}
+		if (name === stage && faulted) {
+			issues.push({
+				origin: 'instrument',
+				path: 'src/core/instrument.ts',
+				message: 'instrument fault',
+			})
+		}
+		return { stage: name, elapsed: 1, issues }
+	})
+	return {
+		id: '88a5addc-7d33-40dc-9a5a-104b71f8787d',
+		digest: '6ca20c3bff623031d3955b9d1a76d71d',
+		toolchain: PROBE_EXAMPLE_TOOLCHAIN,
+		project: PROBE_EXAMPLE_PROJECT,
+		case: caseResults,
+		control: controlResults,
+		elapsed: 10,
+	}
+}
+
+/** Observes `computeReceipt` across every boolean condition combination and stage. */
+export function observeReceiptCases(): readonly MatrixCase[] {
+	const subjects = buildMatrixSubjects({
+		ran: PROBE_RECEIPT_BOOLEANS,
+		clean: PROBE_RECEIPT_BOOLEANS,
+		faulted: PROBE_RECEIPT_BOOLEANS,
+		broke: PROBE_RECEIPT_BOOLEANS,
+		stayed: PROBE_RECEIPT_BOOLEANS,
+	})
+	return filterMatrixDistinct(
+		PROBE_STAGES.flatMap((stage) =>
+			subjects.map((subject) => ({
+				label: `${stage}:${JSON.stringify(subject)}`,
+				subject,
+				observed: {
+					minted:
+						computeReceipt(buildReceiptVerdict(subject, stage), stage) === undefined ? 'no' : 'yes',
+				},
+			})),
+		),
+	)
 }

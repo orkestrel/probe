@@ -273,12 +273,12 @@ describe('lint stage', () => {
 			// evidence about a pipe this host has filled rather than about writes it refuses at all.
 			expect(await readPipeWrites(4_096, CLOSE_WRITE)).toStrictEqual([true, true])
 			const payload = await readStallPayload()
+			context.skip(
+				payload === undefined,
+				'this host settles a close-sized write into a child that never reads whatever came before it, so the pipe the stage writes its close into cannot be filled here',
+			)
 			if (payload === undefined) {
-				context.skip(
-					true,
-					'this host settles a close-sized write into a child that never reads whatever came before it, so the pipe the stage writes its close into cannot be filled here',
-				)
-				return
+				throw new Error('The stall payload check should have skipped when undefined')
 			}
 			const scratch = createScratch({ files: FIXTURE })
 			const path = 'tests/src/server/lint-stall.test.ts'
