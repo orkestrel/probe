@@ -245,6 +245,49 @@ if (boundary !== undefined) {
 
 `length` reads `40`, the encoded body's byte length, and `message.method` reads `initialized`.
 
+### Frame one decode call
+
+`LSPFraming` advances one decode call through its complete frames. Build it over the retained
+remainder of the previous call, iterate it to exhaustion, then read `state` for the remainder to
+retain for the next call. It records the messages it yields, and a framing failure carries them as
+`LSPErrorContext.messages`, so a caller keeps the messages that arrived before the failing frame.
+
+```ts
+import type { LSPDecodeState } from '@orkestrel/lsp'
+import { buildLSPSegment, LSPFraming } from '@orkestrel/lsp'
+
+declare const previous: LSPDecodeState | undefined
+declare const chunk: Uint8Array
+
+const framing = new LSPFraming(buildLSPSegment(previous, chunk))
+const messages = [...framing]
+const retained = framing.state
+```
+
+## Session state
+
+`LSPSession` owns one client generation's decoder, capabilities, documents, and diagnostic results,
+and holds no transport. A new generation builds a fresh session, so a retired generation's bytes,
+capabilities, and documents never reach the one that replaced it. `accept()` stores a frozen shallow
+copy of the server capabilities, `record()` stores a result identifier with its diagnostics, and
+`forget()` removes the entry for a document.
+
+### Own one client generation
+
+```ts
+import { LSPSession } from '@orkestrel/lsp'
+
+const session = new LSPSession()
+const uri = 'file:///document.ts'
+
+session.accept({ textDocumentSync: 1 })
+session.open(uri)
+session.record(uri, { resultId: 'first', diagnostics: [] })
+const entry = session.diagnostics.get(uri)
+session.forget(uri)
+session.release(uri)
+```
+
 ## Validation
 
 Every payload this package reads off the wire arrives as `unknown`, so each guard narrows one
@@ -352,15 +395,25 @@ The transport interface exposes these behavioral methods:
 | `send`  | `send(bytes: Uint8Array): Promise<boolean>` | Sends bytes and reports whether the transport accepted them. |
 | `close` | `close(): Promise<void>`                    | Closes the active transport generation.                      |
 
-#### `LSPChain`
+#### `LSPStdioTransportInterface`
 
-The chain exposes its iterator step and owned byte projections:
+The stdio transport interface carries the byte transport's behavioral methods:
+
+| Method  | Signature                                   | Summary                                                      |
+| ------- | ------------------------------------------- | ------------------------------------------------------------ |
+| `start` | `start(): Promise<void>`                    | Starts or restarts the byte transport.                       |
+| `send`  | `send(bytes: Uint8Array): Promise<boolean>` | Sends bytes and reports whether the transport accepted them. |
+| `close` | `close(): Promise<void>`                    | Closes the active transport generation.                      |
+
+#### `LSPChainInterface`
+
+The chain interface exposes its iterator step and owned byte projections:
 
 | Method | Signature                                           | Summary                                                                         |
 | ------ | --------------------------------------------------- | ------------------------------------------------------------------------------- |
 | `next` | `next(): IteratorResult<LSPDecodeState, undefined>` | Yields the next segment, newest first, or reports exhaustion.                   |
 | `join` | `join(): Uint8Array`                                | Flattens the remaining segments into an owned buffer at their original offsets. |
-| `tail` | `tail(count: number): Uint8Array`                   | Takes at most the requested final bytes, refusing a negative allocation length. |
+| `tail` | `tail(count: number): Uint8Array`                   | Takes at most the requested final bytes of the retained bytes.                  |
 
 Consume one traversal through its iterator protocol:
 
@@ -371,6 +424,55 @@ import { LSPChain } from '@orkestrel/lsp'
 declare const state: LSPDecodeState
 const chain = new LSPChain(state)
 const first = chain.next()
+```
+
+#### `LSPFramingInterface`
+
+The framing interface exposes its iterator step over one decode call:
+
+| Method | Signature                                           | Summary                                                                                         |
+| ------ | --------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `next` | `next(): IteratorResult<JSONRPCMessage, undefined>` | Yields the next complete frame as a message, or reports that no further complete frame is held. |
+
+Step one frame at a time and read the retained remainder:
+
+```ts
+import type { LSPDecodeState } from '@orkestrel/lsp'
+import { LSPFraming } from '@orkestrel/lsp'
+
+declare const state: LSPDecodeState | undefined
+
+const framing = new LSPFraming(state)
+const first = framing.next()
+const retained = framing.state
+```
+
+#### `LSPSessionInterface`
+
+The session interface exposes the behavioral methods one client generation owns:
+
+| Method    | Signature                                                      | Summary                                                                                       |
+| --------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `accept`  | `accept(capabilities: LSPServerCapabilities): void`            | Accepts the server capabilities from the initialize result, replacing any earlier acceptance. |
+| `decode`  | `decode(chunk: Uint8Array): readonly JSONRPCMessage[]`         | Appends received bytes and returns every message they complete.                               |
+| `open`    | `open(uri: LSPDocumentURI): void`                              | Marks a document URI as owned by this generation.                                             |
+| `release` | `release(uri: LSPDocumentURI): void`                           | Releases a document URI, and does nothing when the URI is not open.                           |
+| `record`  | `record(uri: LSPDocumentURI, entry: LSPDiagnosticEntry): void` | Records the diagnostics a server reported for a document, replacing any earlier entry for it. |
+| `forget`  | `forget(uri: LSPDocumentURI): void`                            | Forgets the diagnostics recorded for a document, and does nothing when none were recorded.    |
+
+Decode a chunk, then read what the session retained:
+
+```ts
+import type { LSPServerCapabilities } from '@orkestrel/lsp'
+import { LSPSession } from '@orkestrel/lsp'
+
+declare const capabilities: LSPServerCapabilities
+declare const chunk: Uint8Array
+
+const session = new LSPSession()
+session.accept(capabilities)
+const messages = session.decode(chunk)
+const accepted = session.capabilities
 ```
 
 ## Surface
@@ -413,22 +515,28 @@ The framing, timing, and error surface provides these exports.
 It checks the declared code and context members; context objects and callable contexts are accepted
 when their members conform, and message arrays are checked by index without running their iterator.
 
-| Name               | Kind      | Signature                                                                                                                                                                                                                                                                                          | Summary                                                                                     |
-| ------------------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `encodeLSPMessage` | function  | `(message: JSONRPCMessage) => Uint8Array`                                                                                                                                                                                                                                                          | Encodes a JSON-RPC message as one byte-accurate LSP base-protocol frame.                    |
-| `parseLSPMessages` | function  | `(chunk: Uint8Array, state?: LSPDecodeState) => readonly [messages: readonly JSONRPCMessage[], state: LSPDecodeState \| undefined]`                                                                                                                                                                | Parses a byte chunk into complete LSP base-protocol messages and retained decode state.     |
-| `LSPDecodeState`   | type      | `{ readonly bytes: Uint8Array; readonly previous?: LSPDecodeState; readonly size: number; readonly boundary?: never; readonly length?: never; } \| { readonly bytes: Uint8Array; readonly previous?: LSPDecodeState; readonly size: number; readonly boundary: number; readonly length: number; }` | Retains incremental base-protocol bytes and resolved framing metadata between decode calls. |
-| `buildLSPSegment`  | function  | `(state: LSPDecodeState \| undefined, chunk: Uint8Array) => LSPDecodeState \| undefined`                                                                                                                                                                                                           | Appends an owned byte segment while retaining the preceding framing metadata.               |
-| `LSPChain`         | class     | `new (state: LSPDecodeState) => IterableIterator<LSPDecodeState>`                                                                                                                                                                                                                                  | Walks retained decode segments newest first and copies their bytes in arrival order.        |
-| `scanLSPBoundary`  | function  | `(bytes: Uint8Array) => number \| undefined`                                                                                                                                                                                                                                                       | Finds the first base-protocol header boundary in a flat buffer.                             |
-| `readLSPHeader`    | function  | `(header: Uint8Array, messages?: readonly JSONRPCMessage[]) => number`                                                                                                                                                                                                                             | Reads one base-protocol header block and returns the content length it declares.            |
-| `readLSPBody`      | function  | `(body: Uint8Array, messages?: readonly JSONRPCMessage[]) => JSONRPCMessage`                                                                                                                                                                                                                       | Reads one base-protocol content body as a validated JSON-RPC message.                       |
-| `waitForDeadline`  | function  | `(timeout: number) => Promise<void>`                                                                                                                                                                                                                                                               | Waits for a deadline to elapse without holding the host event loop open.                    |
-| `LSPError`         | class     | `new (message: string, options: LSPErrorOptions) => LSPError`                                                                                                                                                                                                                                      | Reports a package failure with a stable machine-readable category.                          |
-| `isLSPError`       | function  | `(value: unknown) => value is LSPError`                                                                                                                                                                                                                                                            | Checks whether an unknown value is a branded package error.                                 |
-| `LSPErrorCode`     | type      | `(typeof LSP_ERROR_CODES)[number]`                                                                                                                                                                                                                                                                 | Identifies a stable package failure category, derived from `LSP_ERROR_CODES`.               |
-| `LSPErrorContext`  | interface | `{ code?, messages?, value? }`                                                                                                                                                                                                                                                                     | Describes structured details attached to an `LSPError`.                                     |
-| `LSPErrorOptions`  | interface | `{ code, context?, cause? }`                                                                                                                                                                                                                                                                       | Configures an `LSPError` instance.                                                          |
+| Name                  | Kind      | Signature                                                                                                                                                                                                                                                                                          | Summary                                                                                                                   |
+| --------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `encodeLSPMessage`    | function  | `(message: JSONRPCMessage) => Uint8Array`                                                                                                                                                                                                                                                          | Encodes a JSON-RPC message as one byte-accurate LSP base-protocol frame.                                                  |
+| `parseLSPMessages`    | function  | `(chunk: Uint8Array, state?: LSPDecodeState) => readonly [messages: readonly JSONRPCMessage[], state: LSPDecodeState \| undefined]`                                                                                                                                                                | Parses a byte chunk into complete LSP base-protocol messages and retained decode state.                                   |
+| `LSPDecodeState`      | type      | `{ readonly bytes: Uint8Array; readonly previous?: LSPDecodeState; readonly size: number; readonly boundary?: never; readonly length?: never; } \| { readonly bytes: Uint8Array; readonly previous?: LSPDecodeState; readonly size: number; readonly boundary: number; readonly length: number; }` | Retains incremental base-protocol bytes and resolved framing metadata between decode calls.                               |
+| `buildLSPSegment`     | function  | `(state: LSPDecodeState \| undefined, chunk: Uint8Array) => LSPDecodeState \| undefined`                                                                                                                                                                                                           | Appends an owned byte segment while retaining the preceding framing metadata.                                             |
+| `LSPChain`            | class     | `new (state: LSPDecodeState) => LSPChainInterface`                                                                                                                                                                                                                                                 | Walks retained decode segments newest first and copies their bytes in arrival order.                                      |
+| `LSPChainInterface`   | interface | `{ next(), join(), tail() }`                                                                                                                                                                                                                                                                       | Defines the iterator that walks retained decode segments newest first and copies their bytes in arrival order.            |
+| `LSPFraming`          | class     | `new (state: LSPDecodeState \| undefined) => LSPFramingInterface`                                                                                                                                                                                                                                  | Advances one decode call through its complete frames and retained remainder.                                              |
+| `LSPFramingInterface` | interface | `{ state, next() }`                                                                                                                                                                                                                                                                                | Defines the iterator that yields each complete frame of one decode call as a message.                                     |
+| `LSPDiagnosticEntry`  | interface | `{ resultId, diagnostics }`                                                                                                                                                                                                                                                                        | Describes the diagnostics a server reported for one document and the result identifier that names that report.            |
+| `LSPSession`          | class     | `new () => LSPSessionInterface`                                                                                                                                                                                                                                                                    | Owns one client generation's decoder, capabilities, documents, and diagnostic results.                                    |
+| `LSPSessionInterface` | interface | `{ capabilities, accept(), documents, diagnostics, decode(), open(), release(), record(), forget() }`                                                                                                                                                                                              | Defines the state one client generation owns: its decoder, capabilities, open documents, and recorded diagnostic results. |
+| `scanLSPBoundary`     | function  | `(bytes: Uint8Array) => number \| undefined`                                                                                                                                                                                                                                                       | Finds the first base-protocol header boundary in a flat buffer.                                                           |
+| `readLSPHeader`       | function  | `(header: Uint8Array, messages?: readonly JSONRPCMessage[]) => number`                                                                                                                                                                                                                             | Reads one base-protocol header block and returns the content length it declares.                                          |
+| `readLSPBody`         | function  | `(body: Uint8Array, messages?: readonly JSONRPCMessage[]) => JSONRPCMessage`                                                                                                                                                                                                                       | Reads one base-protocol content body as a validated JSON-RPC message.                                                     |
+| `waitForDeadline`     | function  | `(timeout: number) => Promise<void>`                                                                                                                                                                                                                                                               | Waits for a deadline to elapse without holding the host event loop open.                                                  |
+| `LSPError`            | class     | `new (message: string, options: LSPErrorOptions) => LSPError`                                                                                                                                                                                                                                      | Reports a package failure with a stable machine-readable category.                                                        |
+| `isLSPError`          | function  | `(value: unknown) => value is LSPError`                                                                                                                                                                                                                                                            | Checks whether an unknown value is a branded package error.                                                               |
+| `LSPErrorCode`        | type      | `(typeof LSP_ERROR_CODES)[number]`                                                                                                                                                                                                                                                                 | Identifies a stable package failure category, derived from `LSP_ERROR_CODES`.                                             |
+| `LSPErrorContext`     | interface | `{ code?, messages?, value? }`                                                                                                                                                                                                                                                                     | Describes structured details attached to an `LSPError`.                                                                   |
+| `LSPErrorOptions`     | interface | `{ code, context?, cause? }`                                                                                                                                                                                                                                                                       | Configures an `LSPError` instance.                                                                                        |
 
 ### Initialization
 
@@ -522,6 +630,7 @@ The constant surface provides these protocol names, advertisements, and limits.
 - [`tests/src/core/factories.test.ts`](../tests/src/core/factories.test.ts) — `createLSPClient` returns a working `LSPClientInterface` over the options it is handed.
 - [`tests/src/core/LSPFraming.test.ts`](../tests/src/core/LSPFraming.test.ts) — frame transitions, retained incomplete state, refusal contexts, and coalesced-frame depth.
 - [`tests/src/core/LSPChain.test.ts`](../tests/src/core/LSPChain.test.ts) — segment order, owned joins and tails, iterator exhaustion, and a deep single-byte chain.
+- [`tests/src/core/LSPSession.test.ts`](../tests/src/core/LSPSession.test.ts) — split-byte decoding, accepted capability snapshots, document ownership, and recorded and forgotten diagnostic entries.
 - [`tests/src/core/helpers.test.ts`](../tests/src/core/helpers.test.ts) — `encodeLSPMessage`, the `scanLSPBoundary` index, the `readLSPHeader` and `readLSPBody` grammars with their coded refusals, and `waitForDeadline`.
 - [`tests/src/core/parsers.test.ts`](../tests/src/core/parsers.test.ts) — `parseLSPMessages` over split, coalesced, and malformed frames, and the state it retains between calls.
 - [`tests/src/core/validators.test.ts`](../tests/src/core/validators.test.ts) — every guard accepts its own shape, refuses a near miss, and stays total for a hostile value.
