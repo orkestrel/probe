@@ -105,7 +105,7 @@
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.61.0",
 		"@orkestrel/guide": "^0.0.40",
-		"@orkestrel/scaffold": "^0.0.163",
+		"@orkestrel/scaffold": "^0.0.164",
 		"@orkestrel/test": "^0.0.59",
 		"@types/node": "^24.19.5",
 		"oxfmt": "^0.82.0",
