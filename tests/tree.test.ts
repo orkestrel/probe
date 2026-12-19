@@ -1,3 +1,5 @@
+import type { TLACase } from '@orkestrel/test'
+import * as tla from 'tla'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -7,6 +9,7 @@ import {
 	dropMatrixRow,
 	parseMatrix,
 	renderMatrixFindings,
+	renderTLAFindings,
 	replaceMatrixOutcome,
 	replaceMatrixWhy,
 	scanMatrix,
@@ -17,7 +20,15 @@ import {
 	scanMatrixTransitions,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
-import { listMatrices, readMatrices, readMatrix } from '@orkestrel/test/server'
+import {
+	listMatrices,
+	listTLASpecs,
+	readMatrices,
+	readMatrix,
+	readTLASpec,
+	scanTLA,
+	scanTLACitations,
+} from '@orkestrel/test/server'
 import { describe, expect, it } from 'vitest'
 import { PROBE_RECEIPT_BOOLEANS, WORKSPACE_ROOT, observeReceiptCases } from './setup.js'
 import {
@@ -25,6 +36,8 @@ import {
 	PROBE_REFUSAL_PARENTS,
 	PROBE_STAGE_EVENTS,
 	PROBE_STAGE_STATES,
+	PROBE_TLA_CASES,
+	PROBE_TLA_DIRECTORY,
 	observeLifecycleCases,
 	observeRefusalCases,
 } from './setupServer.js'
@@ -180,4 +193,26 @@ describe('decision and transition matrices', () => {
 		).toBeGreaterThan(0)
 		expect(parseMatrix('lifecycle', '# Empty\n').findings.length).toBeGreaterThan(0)
 	}, 30_000)
+})
+
+describe('TLA-ts concurrency models', () => {
+	it('lists every tracked TLA-ts specification 1:1 with PROBE_TLA_CASES', () => {
+		const names = PROBE_TLA_CASES.map((entry: TLACase) => entry.name)
+		expect(listTLASpecs(PROBE_TLA_DIRECTORY)).toStrictEqual(
+			names.toSorted((left, right) => left.localeCompare(right, 'en')),
+		)
+	})
+
+	it.for(PROBE_TLA_CASES)(
+		'verifies $name TLA-ts model and negative controls',
+		{ timeout: 60_000 },
+		async (entry) => {
+			const source = readTLASpec(PROBE_TLA_DIRECTORY, entry.name)
+			expect(renderTLAFindings(scanTLACitations(ROOT, entry, source))).toBe('')
+			const result = await scanTLA(tla, entry, source)
+			expect(renderTLAFindings(result.findings)).toBe('')
+			expect(result.distinct).toBeGreaterThan(0)
+			expect(result.tier).toBe('native')
+		},
+	)
 })

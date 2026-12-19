@@ -12,6 +12,8 @@ import { describe, expect, it } from 'vitest'
 import { WORKSPACE_ROOT } from './setup.js'
 import {
 	PROBE_LINT_FIXTURE,
+	PROBE_TLA_CASES,
+	PROBE_TLA_DIRECTORY,
 	REFUSED_RUNTIME_TARGETS,
 	buildClaim,
 	buildProbeClaim,
@@ -702,5 +704,14 @@ describe('server test setup', () => {
 		expect(refusals).toHaveLength(16)
 		const lifecycle = await observeLifecycleCases()
 		expect(lifecycle.length).toBeGreaterThanOrEqual(15)
+	})
+
+	it('declares the three tracked TLA-ts concurrency specifications under PROBE_TLA_DIRECTORY', () => {
+		expect(PROBE_TLA_DIRECTORY).toContain('fixtures')
+		expect(PROBE_TLA_CASES.map((entry) => entry.name)).toStrictEqual([
+			'probeProveDestroy',
+			'lintStageDraftLoop',
+			'probeServerConstruction',
+		])
 	})
 })

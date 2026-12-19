@@ -1,5 +1,5 @@
 import type { MCPLimitOptions } from '@orkestrel/mcp'
-import type { MatrixCase } from '@orkestrel/test'
+import type { MatrixCase, TLACase } from '@orkestrel/test'
 import type { Interface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { createTool, createToolManager } from '@orkestrel/tool'
@@ -1926,3 +1926,67 @@ export async function observeLifecycleCases(): Promise<readonly MatrixCase[]> {
 
 	return filterMatrixDistinct(cases)
 }
+
+/** Locates the directory holding tracked bounded TLA-ts concurrency specifications. */
+export const PROBE_TLA_DIRECTORY = resolve(fileURLToPath(WORKSPACE_ROOT), 'tests/fixtures/tla')
+
+/** Lists every tracked TLA-ts specification with its invariants, state budget, and negative controls. */
+export const PROBE_TLA_CASES: readonly TLACase[] = Object.freeze([
+	Object.freeze({
+		name: 'probeProveDestroy',
+		subjects: Object.freeze(['src/server/Probe.ts']),
+		deadlock: false,
+		invariants: Object.freeze(['noProveEmitAfterDestroy', 'noVerdictAfterDestroy']),
+		states: 16,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noProveEmitAfterDestroy',
+				from: "if (state.phase !== 'inspecting') return\n\tif (state.closing === 'yes') return\n\tstate.phase = 'emitted'",
+				to: "if (state.phase !== 'inspecting') return\n\tstate.phase = 'emitted'",
+			}),
+			Object.freeze({
+				target: 'noVerdictAfterDestroy',
+				from: "if (state.phase !== 'emitted') return\n\tif (state.closing === 'yes') return\n\tstate.phase = 'returned'",
+				to: "if (state.phase !== 'emitted') return\n\tstate.phase = 'returned'",
+			}),
+		]),
+	}),
+	Object.freeze({
+		name: 'lintStageDraftLoop',
+		subjects: Object.freeze(['src/server/stages/LintStage.ts']),
+		deadlock: false,
+		invariants: Object.freeze(['noResultAfterDestroy', 'noRevisionBumpOnAbortedDraft']),
+		states: 32,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noResultAfterDestroy',
+				from: "if (state.phase !== 'between' && state.phase !== 'draft2') return\n\tif (state.closing === 'yes') return\n\tstate.phase = 'returned'",
+				to: "if (state.phase !== 'between' && state.phase !== 'draft2') return\n\tstate.phase = 'returned'",
+			}),
+			Object.freeze({
+				target: 'noRevisionBumpOnAbortedDraft',
+				from: "if (state.closing === 'yes') return\n\tif (state.aborted === 'yes') return\n\tstate.phase = 'draft2'",
+				to: "if (state.closing === 'yes') return\n\tstate.phase = 'draft2'",
+			}),
+		]),
+	}),
+	Object.freeze({
+		name: 'probeServerConstruction',
+		subjects: Object.freeze(['src/server/ProbeServer.ts']),
+		deadlock: false,
+		invariants: Object.freeze(['noStartAfterDestroy', 'destroyReleasesConstructedProbe']),
+		states: 16,
+		controls: Object.freeze([
+			Object.freeze({
+				target: 'noStartAfterDestroy',
+				from: "if (state.phase !== 'constructed') return\n\tif (state.closing === 'yes') return\n\tstate.phase = 'started'",
+				to: "if (state.phase !== 'constructed') return\n\tstate.phase = 'started'",
+			}),
+			Object.freeze({
+				target: 'destroyReleasesConstructedProbe',
+				from: "state.released = 'yes'\n\tstate.phase = 'closed'",
+				to: "state.phase = 'closed'",
+			}),
+		]),
+	}),
+])
