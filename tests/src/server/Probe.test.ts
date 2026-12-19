@@ -1712,18 +1712,47 @@ if (fs.existsSync(active) && !fs.existsSync(held) && !process.argv.includes('--s
 		{ timeout: 240_000 },
 		async () => {
 			const scratch = createScratch({ prefix: 'probe-project-deadline-' })
-			scratch.write('package.json', '{"type":"module"}\n')
-			scratch.link('node_modules', resolve(ROOT, 'node_modules'))
-			scratch.write(
-				'tsconfig.json',
-				'{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","target":"ESNext","strict":true,"types":["node","vitest/globals"]},"files":["src/core/index.ts"]}\n',
-			)
+			writeProbeFixture(scratch, ROOT)
 			scratch.write('src/core/index.ts', 'export const READY = true\n')
-			scratch.write(
-				'vite.config.ts',
-				"import { defineConfig } from 'vitest/config'\nexport default defineConfig({ test: { projects: [{ test: { name: 'probe', include: ['tmp/probes/**/*.test.ts'], environment: 'node' } }] } })\n",
-			)
 			scratch.write('tmp/probes/.keep', '')
+			const connections = createRecorder<[Socket]>()
+			const gate = createServer((socket) => {
+				socket.on('error', () => {})
+				connections.handler(socket)
+			})
+			await new Promise<void>((ready) => gate.listen(0, '127.0.0.1', ready))
+			const address = gate.address()
+			if (address === null || typeof address === 'string') throw new Error('Missing gate port')
+			scratch.remove('node_modules/typescript')
+			scratch.write(
+				'node_modules/typescript/package.json',
+				JSON.stringify({
+					name: 'typescript',
+					version: readWorkspaceManifest(ROOT, 'typescript').contents.version,
+					bin: { tsc: 'held.cjs' },
+				}),
+			)
+			// Hold caller-named project resolution after boot, independently of the compiler's speed.
+			scratch.write(
+				'node_modules/typescript/held.cjs',
+				`const fs = require('node:fs')
+const active = ${JSON.stringify(resolve(scratch.path, 'hold-resolve'))}
+const held = ${JSON.stringify(resolve(scratch.path, 'resolve-held'))}
+if (
+	fs.existsSync(active) &&
+	!fs.existsSync(held) &&
+	process.argv.includes('--showConfig') &&
+	process.argv.some((arg) => arg.includes('tsconfig.generated.json'))
+) {
+	fs.writeFileSync(held, '')
+	const socket = require('node:net').connect(${address.port}, '127.0.0.1')
+	socket.once('data', () => {
+		socket.end()
+		require(${JSON.stringify(resolveWorkspaceBinary(ROOT, 'typescript', 'tsc'))})
+	})
+} else require(${JSON.stringify(resolveWorkspaceBinary(ROOT, 'typescript', 'tsc'))})
+`,
+			)
 			const project = 'projects/tsconfig.generated.json'
 			const expirations = createRecorder<[Claim]>()
 			const probe = new Probe({
@@ -1731,7 +1760,6 @@ if (fs.existsSync(active) && !fs.existsSync(held) && !process.argv.includes('--s
 				deadline: 15_000,
 				on: { expire: expirations.handler },
 			})
-			void probe.start().catch(() => {})
 			const test = {
 				path: 'tmp/probes/project-deadline.test.ts',
 				text: "import { expect, test } from 'vitest'\ntest('passes', () => expect(1).toBe(1))\n",
@@ -1760,30 +1788,18 @@ if (fs.existsSync(active) && !fs.existsSync(held) && !process.argv.includes('--s
 				},
 			}
 			try {
-				// Boot runs its own control claims through the stages, and every one of those
-				// inspections races this case's deadline. The probe therefore arms over the
-				// small tree written so far, and the tree that outruns that deadline lands after it.
-				// A boot that expires rejects without emitting the `arm` event, and only the next
-				// `prove` call retries the arming, so a guard placed after that tree waits for an
-				// event that can no longer fire. The guard covers a spawn-and-initialize on a
-				// contended host, not an idle one.
-				await Promise.race([
-					new Promise<void>((armed) => probe.emitter.on('arm', () => armed())),
-					waitForDelay(60_000).then(() => {
-						throw new Error('The project deadline fixture did not arm')
-					}),
-				])
-				for (const index of Array.from({ length: 10_000 }).keys()) {
-					scratch.write(`generated/d${index}/index.ts`, 'export {}\n')
-				}
-				const include = Array.from(
-					{ length: 3_000 },
-					(_, index) => `../generated/d${index}/**/*.ts`,
+				const armed = waitForProbeBoot(
+					probe,
+					'the project deadline fixture to arm',
+					computeProbeBootBudget(),
 				)
+				await probe.start()
+				await armed
 				scratch.write(
 					project,
-					`${JSON.stringify({ compilerOptions: { skipLibCheck: true, types: [] }, include })}\n`,
+					'{"compilerOptions":{"skipLibCheck":true,"types":[]},"files":["../src/core/index.ts"]}\n',
 				)
+				scratch.write('hold-resolve', '')
 				await expect(probe.prove(claim)).rejects.toMatchObject({
 					name: 'ProbeError',
 					message: 'The type stage project resolution exceeded 15000 ms',
@@ -1791,11 +1807,9 @@ if (fs.existsSync(active) && !fs.existsSync(held) && !process.argv.includes('--s
 					code: 'deadline',
 					context: { stage: 'type', deadline: 15000 },
 				})
+				expect(connections.count).toBe(1)
 				expect(expirations.calls).toStrictEqual([[claim]])
-				// The recovery claim runs every stage, and the runtime and type stages each walk the
-				// whole workspace. Removing the generated tree first leaves both walks small, so the
-				// recovery clears the same deadline the project resolution exceeded.
-				scratch.remove('generated')
+				scratch.remove('hold-resolve')
 				scratch.remove(project)
 				const served = await probe.prove({
 					project: 'tsconfig.json',
@@ -1822,10 +1836,10 @@ if (fs.existsSync(active) && !fs.existsSync(held) && !process.argv.includes('--s
 				})
 				expect(served.receipt).toBeTypeOf('string')
 			} finally {
-				const teardown = createTeardown()
-				teardown.add(() => scratch.destroy())
-				teardown.add(() => probe.destroy())
-				await teardown.destroy()
+				await probe.destroy()
+				for (const [socket] of connections.calls) socket.destroy()
+				await new Promise<void>((closed) => gate.close(() => closed()))
+				scratch.destroy()
 			}
 		},
 	)
