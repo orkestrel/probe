@@ -9,7 +9,7 @@ import {
 	releaseProbeGate,
 	buildProbeClaim,
 } from '../../setupServer.js'
-import type { Claim, ProbeEventMap, Toolchain, Verdict } from '@src/core'
+import type { Claim, Control, ProbeEventMap, Toolchain, Verdict } from '@src/core'
 import type { Socket } from 'node:net'
 import {
 	existsSync,
@@ -2945,4 +2945,64 @@ if (fs.existsSync(active) && !fs.existsSync(held) && !process.argv.includes('--s
 			await teardown.destroy()
 		}
 	})
+
+	it(
+		'suppresses prove emission and rejects with destroyed when destroyed before emitting prove',
+		{ timeout: computeProbeBootBudget() + PROBE_FIXTURE_PROOF + PROBE_FIXTURE_DISPOSAL },
+		async () => {
+			const scratch = createScratch()
+			writeProbeFixture(scratch, ROOT)
+			scratch.write(
+				'tsconfig.json',
+				'{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","target":"ESNext","lib":["ES5"],"skipLibCheck":true,"types":[]}}\n',
+			)
+			const probe = new Probe({ workspace: scratch.path })
+			const proved = { count: 0 }
+			const stageReads = { count: 0 }
+			const closing: { promise?: Promise<void> } = {}
+			probe.emitter.on('prove', () => {
+				proved.count += 1
+			})
+			const control: Control = {
+				files: [],
+				test: {
+					path: 'tmp/probes/prove-destroy.test.ts',
+					text: "import { test } from 'vitest'\ntest('fails', () => { throw new Error('control') })\n",
+				},
+				stage: 'runtime',
+				reason: 'the control throws',
+			}
+			Object.defineProperty(control, 'stage', {
+				get() {
+					stageReads.count += 1
+					if (stageReads.count === 2) closing.promise = probe.destroy()
+					return 'runtime'
+				},
+			})
+			const claim: Claim = {
+				project: 'tsconfig.json',
+				case: {
+					files: [],
+					test: {
+						path: 'tmp/probes/prove-destroy.test.ts',
+						text: "import { test } from 'vitest'\ntest('passes', () => {})\n",
+					},
+				},
+				control,
+			}
+			try {
+				await expect(probe.prove(claim)).rejects.toMatchObject({
+					name: 'ProbeError',
+					origin: 'claimant',
+					code: 'destroyed',
+				})
+				await closing.promise
+				expect(proved.count).toBe(0)
+			} finally {
+				await closing.promise
+				await probe.destroy()
+				scratch.destroy()
+			}
+		},
+	)
 })

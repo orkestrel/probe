@@ -1363,4 +1363,65 @@ describe('lint stage', () => {
 			}
 		},
 	)
+
+	it('rejects a single-draft inspection with destroyed when destroyed before returning', async () => {
+		const scratch = createScratch({ files: FIXTURE })
+		const stage = new LintStage(scratch.path)
+		const holder: { reads: number; closing?: Promise<void> } = { reads: 0 }
+		const first = { path: 'tmp/probes/first.ts', text: PASSING }
+		Object.defineProperty(first, 'path', {
+			get() {
+				holder.reads += 1
+				if (holder.reads === 3) holder.closing = stage.destroy()
+				return 'tmp/probes/first.ts'
+			},
+		})
+		const subject = { files: [], test: first }
+		try {
+			await expect(stage.inspect(subject, { signal: UNBOUNDED })).rejects.toMatchObject({
+				name: 'ProbeError',
+				origin: 'claimant',
+				code: 'destroyed',
+			})
+			await holder.closing
+		} finally {
+			await holder.closing
+			await stage.destroy()
+			scratch.destroy()
+		}
+	})
+
+	it('stops an aborted multi-draft inspection before incrementing revision on the next draft', async () => {
+		const scratch = createScratch({ files: FIXTURE })
+		const stage = new LintStage(scratch.path)
+		const controller = new AbortController()
+		const holder = { reads: 0 }
+		const first = { path: 'tmp/probes/first.ts', text: PASSING }
+		Object.defineProperty(first, 'path', {
+			get() {
+				holder.reads += 1
+				if (holder.reads === 3) controller.abort()
+				return 'tmp/probes/first.ts'
+			},
+		})
+		const subject = {
+			files: [first],
+			test: { path: 'tmp/probes/second.test.ts', text: PASSING },
+		}
+		try {
+			await expect(stage.inspect(subject, { signal: controller.signal })).rejects.toMatchObject({
+				name: 'ProbeError',
+				origin: 'claimant',
+				code: 'deadline',
+			})
+			await stage.inspect(
+				{ files: [], test: { path: 'tmp/probes/third.test.ts', text: PASSING } },
+				{ signal: UNBOUNDED },
+			)
+			expect(scratch.read('versions')).toBe('1\n2\n')
+		} finally {
+			await stage.destroy()
+			scratch.destroy()
+		}
+	})
 })

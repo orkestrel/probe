@@ -214,6 +214,7 @@ export class Probe implements ProbeInterface {
 			}
 			const receipt = computeReceipt(basis, claim.control.stage)
 			const verdict: Verdict = receipt === undefined ? basis : { ...basis, receipt }
+			if (this.#closing !== undefined) throw createDestroyedError('probe')
 			this.#emitter.emit('prove', verdict)
 			return verdict
 		} catch (error) {

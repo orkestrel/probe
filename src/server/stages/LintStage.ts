@@ -130,8 +130,11 @@ export class LintStage implements LintStageInterface {
 		if (client === undefined) throw this.#fault('The Oxlint language server did not initialize')
 		const issues: Issue[] = []
 		for (const draft of [...subject.files, subject.test]) {
+			if (this.#closing !== undefined) throw createDestroyedError('lint stage')
+			if (options.signal.aborted) throw this.#abandoned(draft.path)
 			issues.push(...(await this.#document(client, draft, options.signal)))
 		}
+		if (this.#closing !== undefined) throw createDestroyedError('lint stage')
 		return {
 			stage: this.stage,
 			elapsed: Math.round(performance.now() - started),
