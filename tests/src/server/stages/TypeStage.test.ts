@@ -14,6 +14,8 @@ import {
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { attempt } from '@orkestrel/contract'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createTeardown, waitForCondition } from '@orkestrel/test'
@@ -97,10 +99,19 @@ describe('type stage', () => {
 			scratch.destroy()
 		}
 	})
-	it('reports a missing workspace compiler from start', async () => {
+	it('reports a missing workspace compiler from start', async (context) => {
 		const scratch = createScratch({ prefix: 'probe-type-resolution-' })
 		try {
 			scratch.write('package.json', '{"name":"probe-type-resolution","private":true}\n')
+			// Node reads `NODE_PATH` once at process start, so a host that exports a global module
+			// directory holding the compiler resolves it for a workspace that installs none.
+			const ambient = attempt(() =>
+				createRequire(resolve(scratch.path, 'package.json')).resolve('typescript/package.json'),
+			)
+			context.skip(
+				ambient.success,
+				'this host resolves typescript outside the workspace through a global module directory',
+			)
 			const stage = new TypeStage(scratch.path)
 			await expect(stage.start()).rejects.toMatchObject({
 				origin: 'workspace',

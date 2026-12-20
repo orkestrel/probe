@@ -45,6 +45,7 @@ import {
 	computeProbeBootBudget,
 	describeEnding,
 	readDirectoryNames,
+	createProbeChildEnvironment,
 	createProbeServerInitialize,
 	createProbeServerRequest,
 	writeProbeFixture,
@@ -109,6 +110,7 @@ describe('bin entry', () => {
 		const scratch = createScratch({ files: { 'package.json': '{}\n' } })
 		const child = spawn(process.execPath, [BUILT_ENTRY], {
 			cwd: scratch.path,
+			env: createProbeChildEnvironment(),
 			stdio: ['pipe', 'pipe', 'pipe'],
 		})
 		const ended = readChildEnding(child)

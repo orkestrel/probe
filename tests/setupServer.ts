@@ -289,6 +289,22 @@ export function isProbeServerChild(child: ChildProcess): child is ProbeServerChi
 }
 
 /**
+ * Builds the environment of a child that must resolve the toolchain from its workspace alone.
+ *
+ * @remarks
+ * Node resolves a package from every directory in `NODE_PATH` after the workspace chain, so a host
+ * that exports a global module directory makes an absent workspace package resolvable. The name
+ * folds case because Windows folds environment names.
+ *
+ * @returns The inherited environment without `NODE_PATH`.
+ */
+export function createProbeChildEnvironment(): NodeJS.ProcessEnv {
+	return Object.fromEntries(
+		Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'NODE_PATH'),
+	)
+}
+
+/**
  * Starts a temporary host around the real built ProbeServer entry.
  *
  * @param scratch - The temporary target workspace.
@@ -305,6 +321,7 @@ export function spawnProbeServerHost(
 	const entry = scratch.write('probe-server-host.mjs', createProbeServerHost())
 	const child = spawn(process.execPath, [entry, scratch.path, server, scenario], {
 		cwd: scratch.path,
+		env: createProbeChildEnvironment(),
 		detached: process.platform !== 'win32',
 		stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
 	})

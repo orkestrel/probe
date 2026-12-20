@@ -65,6 +65,7 @@ import {
 	requireProbeBuild,
 	restoreStandardInputFlow,
 	setStandardInputFlow,
+	createProbeChildEnvironment,
 	spawnProbeServerHost,
 	stopProbeChild,
 	waitForFixtureServer,
@@ -185,6 +186,21 @@ describe('server test setup', () => {
 			expect(readDirectoryNames(resolve(scratch.path, 'entries'))).toStrictEqual(['subject.ts'])
 		} finally {
 			scratch.destroy()
+		}
+	})
+
+	it('drops the global module directory from a child environment and keeps every other name', () => {
+		const inherited = { ...process.env }
+		process.env['NODE_PATH'] = resolve(ROOT, 'node_modules')
+		try {
+			const environment = createProbeChildEnvironment()
+			expect(Object.keys(environment).map((name) => name.toUpperCase())).not.toContain('NODE_PATH')
+			expect(Object.keys(environment).length).toBe(
+				Object.keys(process.env).filter((name) => name.toUpperCase() !== 'NODE_PATH').length,
+			)
+		} finally {
+			Reflect.deleteProperty(process.env, 'NODE_PATH')
+			Object.assign(process.env, inherited)
 		}
 	})
 

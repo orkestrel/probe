@@ -506,7 +506,8 @@ else if (process.argv.includes('--showConfig')) {
 							files: [],
 							test: {
 								path: 'tmp/probes/expiry.test.ts',
-								text: "import { readFileSync, writeFileSync } from 'node:fs'\nimport { test } from 'vitest'\ntest('blocks', { timeout: 60_000 }, () => { writeFileSync('runtime-ready', ''); readFileSync('runtime-gate') })\n",
+								// Absolute paths: the in-process runtime stage runs with this process's directory.
+								text: `import { readFileSync, writeFileSync } from 'node:fs'\nimport { test } from 'vitest'\ntest('blocks', { timeout: 60_000 }, () => { writeFileSync(${JSON.stringify(resolve(scratch.path, 'runtime-ready'))}, ''); readFileSync(${JSON.stringify(gate)}) })\n`,
 							},
 						},
 					})
