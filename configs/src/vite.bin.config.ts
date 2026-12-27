@@ -23,6 +23,7 @@ export default defineConfig(
 					banner: (chunk) => (chunk.name === 'main' ? '#!/usr/bin/env node' : ''),
 					paths: {
 						'@src/core': '../src/core/index.js',
+						'@src/browser': '../src/browser/index.js',
 						'@src/server': '../src/server/index.js',
 					},
 				},

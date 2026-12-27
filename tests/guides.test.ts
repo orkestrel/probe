@@ -18,8 +18,10 @@ const PACKAGE_NAME = '@orkestrel/probe'
 /** Each import specifier this package's own guides may resolve against. */
 const MODULES = Object.freeze({
 	[PACKAGE_NAME]: 'src/core',
+	'@orkestrel/probe/browser': 'src/browser',
 	'@orkestrel/probe/server': 'src/server',
 	'@src/core': 'src/core',
+	'@src/browser': 'src/browser',
 	'@src/server': 'src/server',
 })
 /**
@@ -52,6 +54,7 @@ await new GuideCommand({
 		extractProbeSection,
 	} = await import('./setupServer.js')
 	const core = await import('@src/core')
+	const browser = await import('@src/browser')
 	const server = await import('@src/server')
 	const { PROBE_STAGES, RECEIPT_PREFIX, RECEIPT_SEPARATOR } = core
 	const { computeWorkspaceDigest, Probe, readWorkspaceManifest, RuntimeStage } = server
@@ -204,6 +207,7 @@ await new GuideCommand({
 	// Each published class beside the contracts it declares it implements, inherited ones included,
 	// because an interface body carries only its own members.
 	const IMPLEMENTATIONS: ReadonlyArray<readonly [string, readonly string[]]> = [
+		['BrowserProbe', ['BrowserProbeInterface']],
 		['Probe', ['ProbeInterface']],
 		['ProbeServer', ['ProbeServerInterface']],
 		['TypeStage', ['TypeStageInterface', 'StageInterface']],
@@ -214,6 +218,10 @@ await new GuideCommand({
 
 	const GUIDE = requireValue(files[GUIDE_SPEC], `Missing file: ${GUIDE_SPEC}`)
 	const CORE_TYPES = requireValue(files['src/core/types.ts'], 'Missing file: src/core/types.ts')
+	const BROWSER_TYPES = requireValue(
+		files['src/browser/types.ts'],
+		'Missing file: src/browser/types.ts',
+	)
 	const SERVER_TYPES = requireValue(
 		files['src/server/types.ts'],
 		'Missing file: src/server/types.ts',
@@ -228,7 +236,7 @@ await new GuideCommand({
 		it('resolves every value the barrels publish', () => {
 			const published = reflected.surface().map((symbol) => symbol.name)
 			expect(published.length).toBeGreaterThan(0)
-			for (const entry of [core, server]) {
+			for (const entry of [core, browser, server]) {
 				for (const [name, value] of Object.entries(entry)) {
 					expect(value, `${name} resolved to undefined`).toBeDefined()
 					expect(published, `${name} is reachable from no barrel`).toContain(name)
@@ -243,6 +251,7 @@ await new GuideCommand({
 		it('publishes exactly the members each implementation declares it implements', () => {
 			const resolved = new Map<string, unknown>([
 				...Object.entries(core),
+				...Object.entries(browser),
 				...Object.entries(server),
 			])
 			expect(IMPLEMENTATIONS.length).toBeGreaterThan(0)
@@ -253,6 +262,7 @@ await new GuideCommand({
 				const declared = contracts.flatMap((contract) => {
 					const declaration =
 						extractDeclaration(CORE_TYPES, 'interface', contract) ??
+						extractDeclaration(BROWSER_TYPES, 'interface', contract) ??
 						extractDeclaration(SERVER_TYPES, 'interface', contract)
 					const body = requireValue(declaration, `Missing interface: ${contract}`).body
 					return [

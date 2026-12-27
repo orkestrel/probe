@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
 	buildDistributionCases,
+	checkDistributionBrowser,
 	createDistributionSuite,
 	readDistributionOutput,
 	runDistributionNode,
@@ -24,9 +25,10 @@ describe('installed package consumer', () => {
 		expect(observation.actual).toStrictEqual(observation.expected)
 	})
 
-	it('publishes no browser face this proof cannot drive [requires the registry]', (context) => {
-		const faces = DISTRIBUTION_SUITE.read(context).entries.filter((entry) => entry.browsable)
-		expect(faces.map((entry) => entry.subpath)).toStrictEqual([])
+	it('publishes what it declares to a real browser [requires a browser]', async (context) => {
+		expect(await checkDistributionBrowser(DISTRIBUTION_SUITE.read(context), context)).toStrictEqual(
+			[],
+		)
 	})
 
 	it('recognizes errors across distinct packed copies and module formats [requires the registry]', (context) => {
