@@ -1954,7 +1954,7 @@ export const PROBE_TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: Object.freeze(['src/server/Probe.ts']),
 		deadlock: false,
 		invariants: Object.freeze(['noProveEmitAfterDestroy', 'noVerdictAfterDestroy']),
-		states: 16,
+		states: 11,
 		controls: Object.freeze([
 			Object.freeze({
 				target: 'noProveEmitAfterDestroy',
@@ -1973,7 +1973,7 @@ export const PROBE_TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: Object.freeze(['src/server/stages/LintStage.ts']),
 		deadlock: false,
 		invariants: Object.freeze(['noResultAfterDestroy', 'noRevisionBumpOnAbortedDraft']),
-		states: 32,
+		states: 23,
 		controls: Object.freeze([
 			Object.freeze({
 				target: 'noResultAfterDestroy',
@@ -1992,7 +1992,7 @@ export const PROBE_TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: Object.freeze(['src/server/ProbeServer.ts']),
 		deadlock: false,
 		invariants: Object.freeze(['noStartAfterDestroy', 'destroyReleasesConstructedProbe']),
-		states: 16,
+		states: 11,
 		controls: Object.freeze([
 			Object.freeze({
 				target: 'noStartAfterDestroy',
